@@ -1,0 +1,239 @@
+#nullable enable
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.IO;
+using System.Text.Json;
+using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Nodes.Combat;
+using MegaCrit.Sts2.Core.Nodes.CommonUi;
+using MegaCrit.Sts2.Core.Runs;
+using Request = ZhiweiSpire.ProposalPipe.Request;
+
+namespace ZhiweiSpire;
+
+internal static partial class Snapshot
+{
+    private sealed record View(string Token, CombatState Battle, Player Me, Creature[] Party,
+                               CardModel[] Hand, Card[] Cards, Foe[] Enemies);
+    private sealed record Permit(View View, byte[] Board, long Deadline, object[]? Keys, PlayScope? Scope);
+    private sealed record PlayScope(object Run,object Room,object Battle,object Me,int Seat,int Round,int Energy,int Stars,
+        string Locale, Creature[] Party, CardModel[] Hand, Card[] Cards);
+    private static bool Matches(PlayScope a, PlayScope? b)
+    {
+        if(b==null || !ReferenceEquals(a.Run,b.Run) || !ReferenceEquals(a.Room,b.Room) ||
+            !ReferenceEquals(a.Battle,b.Battle) || !ReferenceEquals(a.Me,b.Me) || a.Seat!=b.Seat ||
+            a.Round!=b.Round || a.Locale!=b.Locale || a.Energy!=b.Energy || a.Stars!=b.Stars ||
+            !SameActors(a.Party,b.Party) || a.Hand.Length!=b.Hand.Length)return false;
+        for(int i=0;i<a.Hand.Length;i++){
+            var j=Array.FindIndex(b.Hand,x=>ReferenceEquals(x,a.Hand[i]));
+            if(j<0)return false;
+            var x=a.Cards[i];var y=b.Cards[j];
+            if(x.Instance!=y.Instance || x.Name!=y.Name || x.Type!=y.Type || x.Target!=y.Target ||
+               x.Cost!=y.Cost || x.Star!=y.Star)return false;
+        }
+        return true;
+    }
+    private sealed record Choice(CardModel Card, Creature? Target, string Text);
+    private sealed record Pending(Request Request, Permit Permit, ConfirmUi Ui);
+    private static Permit? latest;
+    private static Pending? prompt;
+    internal enum PlayMode { ReadOnly, Confirm, Direct }
+    internal static PlayMode Mode { get; set; }
+
+    internal static PlayMode ModeFrom(IEnumerable<string> args)
+    {
+        var flags = args.ToHashSet(StringComparer.Ordinal);
+        bool direct = flags.Contains("--zhiwei-spire-direct");
+        bool confirm = flags.Contains("--zhiwei-spire-confirm");
+        if (flags.Contains("--zhiwei-spire-readonly") || direct == confirm) return PlayMode.ReadOnly;
+        return direct ? PlayMode.Direct : PlayMode.Confirm;
+    }
+
+    // Local opt-in belongs to this Mod, never to Steam account settings.
+    // Explicit launch flags override the file; conflicts are read-only.
+    internal static PlayMode InstalledMode(IEnumerable<string> args, string executable)
+    {
+        var flags = args.ToArray();
+        if (flags.Any(x => x.StartsWith("--zhiwei-spire-", StringComparison.Ordinal))) return ModeFrom(flags);
+        try
+        {
+            if (!Path.IsPathFullyQualified(executable)) return PlayMode.ReadOnly;
+            var path = Path.Combine(Path.GetDirectoryName(executable)!, "mods", "ZhiweiSpire", "ZhiweiSpire.mode");
+            var file = new FileInfo(path);
+            if (!file.Exists || file.Length > 16 || (file.Attributes & FileAttributes.ReparsePoint) != 0)
+                return PlayMode.ReadOnly;
+            return File.ReadAllText(path).Trim() switch {
+                "direct" => PlayMode.Direct, "confirm" => PlayMode.Confirm, _ => PlayMode.ReadOnly
+            };
+        }
+        catch (Exception) { return PlayMode.ReadOnly; }
+    }
+
+    private static bool Ready(RunManager manager, CombatManager cm, Player me, bool inCardPlay)
+    {
+        try
+        {
+            return !inCardPlay && cm.IsPartOfPlayerTurn(me) && !cm.IsExecutingCardOrPotionEffect(me)
+                && manager.ActionExecutor is { IsRunning: false, IsPaused: false, CurrentlyRunningAction: null }
+                && NTargetManager.Instance?.IsInSelection != true && NModalContainer.Instance?.OpenModal == null;
+        }
+        catch (Exception) { return false; }
+    }
+
+    internal static object Read()
+    {
+        latest = null;
+        options = null;
+        if (prompt != null) Finish(prompt, "stale");
+        var token = Mode != PlayMode.ReadOnly ? Guid.NewGuid().ToString("N") : null;
+        var board = Capture(token, out var view, out var menu);
+        if (view != null || menu?.HasActions == true)
+        {
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(board);
+            var until = Environment.TickCount64 + 90000;
+            if (view != null) latest = new Permit(view, bytes, until, menu?.Keys.ToArray(),menu?.Scope);
+            if (menu?.HasActions == true) options = new MenuPermit(token!, menu.Keys.ToArray(), bytes, until,menu.Scope,menu.Rows.FindIndex(r=>r.Kind=="end")+1);
+        }
+        return board;
+    }
+
+    private static bool SameActors<T>(T[] x, T[] y) where T : class =>
+        x.Length == y.Length && x.Zip(y).All(p => ReferenceEquals(p.First, p.Second));
+
+    // Resolve again, including duplicate-looking cards and same-name replacements.
+    // The screen label is never used to locate an actor or infer a missing target.
+    private static string? Resolve(Permit permit, Request req, out Choice? chosen)
+    {
+        chosen = null;
+        if (!req.Active || Environment.TickCount64 >= permit.Deadline) return "expired";
+        if (Mode != (req.Direct ? PlayMode.Direct : PlayMode.Confirm)) return "stale";
+        var old = permit.View;
+        var board = Capture(req.Token, out var now, out var menu);
+        if(now==null || old.Token!=req.Token || !ReferenceEquals(old.Battle,now.Battle))return "stale";
+        if(req.Card<1 || req.Card>old.Hand.Length)return "invalid";
+        if(req.Direct && permit.Scope!=null){
+            if(!Matches(permit.Scope,menu?.Scope))return "stale";
+        }else if(!SameActors(old.Enemies.Select(e=>e.Entity).ToArray(),now.Enemies.Select(e=>e.Entity).ToArray()) ||
+            (permit.Keys!=null && (menu==null || !SameActors(permit.Keys,menu.Keys.ToArray()))) ||
+            !ReferenceEquals(old.Me,now.Me) || !SameActors(old.Hand,now.Hand) || !SameActors(old.Party,now.Party) ||
+            !permit.Board.AsSpan().SequenceEqual(JsonSerializer.SerializeToUtf8Bytes(board)))return "stale";
+        var card=old.Hand[req.Card-1];
+        var index=Array.FindIndex(now.Hand,c=>ReferenceEquals(c,card));
+        if(index<0 || old.Cards[req.Card-1].Playable!=true)return "blocked";
+        var desc=now.Cards[index];
+        if (desc.Playable != true || desc.Name.Length == 0 || desc.Cost.Length == 0 || desc.Star == "") return "blocked";
+        Creature? target = null;
+        string label;
+        switch (desc.Target)
+        {
+            case "AnyEnemy":
+                if (req.Enemy <= 0 || req.Player != 0) return "invalid";
+                var foe = now.Enemies.SingleOrDefault(e => e.Id == req.Enemy);
+                if (foe==null && old.Enemies.Any(e=>e.Id==req.Enemy))return "stale";
+                if (foe == null || !foe.Targetable || foe.Name.Length == 0 ||
+                    !old.Enemies.Any(e => e.Id == req.Enemy && e.Targetable && ReferenceEquals(e.Entity, foe.Entity))) return "blocked";
+                target = foe.Entity;
+                label = $"敌{foe.Id} {foe.Name}（{foe.Position}）";
+                break;
+            case "AnyAlly":
+            case "AnyPlayer":
+                if (req.Enemy != 0 || req.Player < 1 || req.Player > now.Party.Length) return "invalid";
+                target = now.Party[req.Player-1];
+                if (!target.IsAlive || !now.Battle.PlayerCreatures.Any(p => ReferenceEquals(p, target))) return "blocked";
+                label = (ReferenceEquals(target, now.Me.Creature) ? "自己" : "队友") + req.Player + "号位";
+                break;
+            case "Self": case "None": case "AllEnemies": case "RandomEnemy": case "AllAllies":
+                if (req.Enemy != 0 || req.Player != 0) return "invalid";
+                label = desc.Target switch { "Self" => "自己", "AllEnemies" => "所有敌人",
+                    "RandomEnemy" => "随机敌人", "AllAllies" => "全体友方", _ => "无指定目标" };
+                break;
+            default: return "unsupported";
+        }
+        if (!card.CanPlay() || (target != null && !card.IsValidTarget(target)) || !card.CanPlayTargeting(target)) return "blocked";
+        string star = desc.Star == null ? "" : $"，{desc.Star} 星";
+        chosen = new Choice(card, target, $"手牌 {req.Card} · {desc.Name}（{desc.Cost} 费{star}） → {label}");
+        return null;
+    }
+
+    private static void Finish(Pending pending, string result)
+    {
+        if (!ReferenceEquals(prompt, pending)) return;
+        prompt = null;
+        pending.Request.Reply.TrySetResult(result);
+        pending.Ui.Close();
+    }
+
+    // Entry points share the same last-moment checks. Nothing is queued by
+    // this mod: capture, resolve and submit happen on the same scene tick.
+    private static string Submit(Permit permit, Request request)
+    {
+        var issue = Resolve(permit, request, out var choice);
+        if (issue != null || choice == null) return issue ?? "blocked";
+        if (Environment.TickCount64 >= permit.Deadline || !request.TryCommit()) return "expired";
+        try { return choice.Card.TryManualPlay(choice.Target) ? "submitted" : "rejected"; }
+        catch (Exception) { return "unknown"; }
+    }
+
+    private static void Decide(Request request, bool accept)
+    {
+        var active = prompt;
+        if (active == null || !ReferenceEquals(request, active.Request)) return;
+        if (!accept) { Finish(active, "declined"); return; }
+        string result;
+        try { result = Submit(active.Permit, request); }
+        catch (Exception) { result = "blocked"; }
+        Finish(active, result);
+    }
+
+    internal static void Tick(ProposalPipe proposals)
+    {
+        long t = Environment.TickCount64;
+        if (latest != null && t >= latest.Deadline) latest = null;
+        if (options != null && t >= options.Deadline) options = null;
+        if (prompt != null && (!prompt.Request.Active || t >= prompt.Permit.Deadline))
+            Finish(prompt, "expired");
+        if (proposals.Take() is { } req) Offer(req);
+    }
+
+    internal static void Offer(Request req)
+    {
+        if (!req.Active) { req.Reply.TrySetResult("expired"); return; }
+        if(req.Say!=null){
+            try{req.Reply.TrySetResult(Team.Speak(req));}catch{req.Reply.TrySetResult("unknown");}
+            return;
+        }
+        if (req.Option != 0) { OfferOption(req); return; }
+        if (Mode != (req.Direct ? PlayMode.Direct : PlayMode.Confirm) ||
+            prompt != null || latest is not { } permit || permit.View.Token != req.Token)
+        {
+            req.Reply.TrySetResult("stale");
+            return;
+        }
+        latest = null; // once, including declined or invalid proposals
+        options = null;
+        try
+        {
+            if (req.Direct)
+            {
+                req.Reply.TrySetResult(Submit(permit, req));
+                return;
+            }
+            var issue = Resolve(permit, req, out var choice);
+            if (issue != null || choice == null) { req.Reply.TrySetResult(issue ?? "blocked"); return; }
+            if (!req.Active) { req.Reply.TrySetResult("expired"); return; }
+            var ui = new ConfirmUi();
+            prompt = new Pending(req, permit, ui);
+            ui.Show(choice.Text, yes => Decide(req, yes));
+        }
+        catch (Exception)
+        {
+            if (prompt != null) Finish(prompt, "blocked");
+            else req.Reply.TrySetResult("blocked");
+        }
+    }
+}

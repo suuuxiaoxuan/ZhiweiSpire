@@ -1,0 +1,4 @@
+artifacts/
+*.mode
+*.player
+*.dll
