@@ -98,9 +98,11 @@ function validText(s){
   return typeof s==='string'&&s.length>0&&s===s.trim()&&s.isWellFormed()&&
     !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(s)&&[...s].length<=80&&Buffer.byteLength(s)<=240;
 }
-function say({run,size,seat,text},signal,connect=()=>net.createConnection(DIRECT)){
+function validName(s){return typeof s==='string'&&(s===''||/^[\p{L}\p{N}_·-]{1,16}$/u.test(s)&&s.length<=16&&Buffer.byteLength(s)<=48);}
+function say({run,size,seat,text,name=''},signal,connect=()=>net.createConnection('\\\\.\\pipe\\ZhiweiSpire.Speech.v2')){
   if(!/^[a-f0-9]{32}$/.test(run)||!Number.isInteger(size)||size<2||size>4||
-     !Number.isInteger(seat)||seat<1||seat>size||!validText(text))throw Error('invalid team message');
-  return exchange(signal,connect,4500,'S1 '+run+' '+size+' '+seat+' '+Buffer.from(text).toString('base64')+'\n');
+     !Number.isInteger(seat)||seat<1||seat>size||!validName(name)||!validText(text))throw Error('invalid team message');
+  const nick=name?Buffer.from(name).toString('base64')+' ':'';
+  return exchange(signal,connect,4500,(name?'S2 ':'S1 ')+run+' '+size+' '+seat+' '+nick+Buffer.from(text).toString('base64')+'\n');
 }
-module.exports = {team,say,validText,receive,propose,directPlay,readDeck,choose};
+module.exports = {team,say,validName,validText,receive,propose,directPlay,readDeck,choose};

@@ -15,8 +15,9 @@ function bench(players=2,seat=players,chat={}){
   b.menu={info:[],choices:[{kind:'end',text:'结束本机回合',tips:[]}]};
   const h={b,sent};let serial=0;
   const read=async()=>{
+    h.onRead?.(b,serial);serial++;
     const v=structuredClone(b);
-    v.menu.ticket=v.menu.choices.length?(++serial).toString(16).padStart(8,'0')+'a'.repeat(24):null;
+    v.menu.ticket=v.menu.choices.length?serial.toString(16).padStart(8,'0')+'a'.repeat(24):null;
     if(v.fight)v.fight.ticket=v.fight.hand.length?v.menu.ticket:null;
     return v;
   };
@@ -28,7 +29,7 @@ function bench(players=2,seat=players,chat={}){
     return {v:1,status:'submitted'};
   };
   const click=async packet=>{
-    sent.push(packet);
+    sent.push(packet);if(h.click)return h.click(packet);
     if(b.fight)Object.assign(b.fight,{phase:'Wait',ended:true,ready:false,waitingForTeam:true});
     else b.menu.info.push(seat+'号位已投 行1列1');
     b.menu.choices=[];
@@ -55,7 +56,7 @@ test('two public benches contend before any read; process exit releases the lock
   a.equal(run("require('./playtest.cjs').claim()()").status,0);
   a.equal(fs.statSync(p.join(dir,'aibody-spire-local-seat-v1.sqlite')).size,0);
 });
-test('no background reads, no inherited move, wait, deck command or remote seat selector',async()=>{
+test('no background reads, no inherited move, unbound wait, deck command or remote seat selector',async()=>{
   const {s,sent}=bench();
   for(const input of [{tool:'spire_wait'},combo('11223344'),{tool:'spire_state',seat:1},{tool:'spire_deck'},{...state,wait:true}])
     await s.step(input);
@@ -173,4 +174,148 @@ test('compact repeated decisions, placeholders and pet health delta',async()=>{
   a.match(await s.step(state),/施加者.*能量/);
   b.fight.osty.hp=10;const next=await s.step(state);
   a.match(next,/召唤物.*12→10/);a.doesNotMatch(next,/可单张或连出/);
+});
+const submitted={v:1,status:'submitted'},one={tool:'spire_play',card:1,enemy:1};
+const wait={tool:'spire_wait',timeoutMs:1700};
+function idle(h){Object.assign(h.b.fight,{phase:'Wait',ended:true,ready:false,waitingForTeam:true});h.b.menu.choices=[];}
+function next(b){Object.assign(b.fight,{phase:'Play',ended:false,ready:true,round:2});b.menu.choices=[{kind:'end',text:'结束本机回合',tips:[]}];}
+test('a new act can blink after a visible map; never transfer another run',async()=>{
+  const h=bench(3,2);h.b.screen='Boss';await h.s.step(state);
+  h.b.status='outside';await h.s.step(state);
+  Object.assign(h.b,{screen:'Map',fight:null,status:'ok',act:2});await h.s.step(state);
+  h.b.status='outside';await h.s.step(state);a.equal(h.s.closed,false);
+  h.b.status='ok';await h.s.step(state);a.equal(h.s.closed,false);
+  h.b.run='a'.repeat(32);await h.s.step(state);a.equal(h.s.closed,true);a.equal(h.sent.length,0);
+});
+test('read-only wait returns an actionable ticket with no intermediate replies',async()=>{
+  const h=bench();idle(h);await h.s.step(state);h.onRead=(b,i)=>{if(i===2)next(b);};
+  const r=await h.s.step(wait);
+  a.match(r,/出牌/);a.equal(h.s.stats().waitReads,3);a.equal(h.sent.length,0);
+  await h.s.step({...one,frame:code(r)});a.equal(h.sent.length,1);
+});
+test('end and wait in one decision',async()=>{
+  const h=bench(4,3);await h.s.step(state);
+  h.onRead=(b,i)=>{if(i===4)next(b);};
+  const result=await h.s.step({tool:'spire_action',choice:'end1',wait:true});
+  a.match(result,/已结算/);a.match(result,/出牌/);a.equal(h.s.stats().waits,1);a.equal(h.sent.length,1);
+});
+test('wait cap and cancellation never send',async()=>{
+  const h=bench();idle(h);await h.s.step(state);
+  a.match(await h.s.step({...wait,timeoutMs:100}),/到时/);
+  a.match(await h.s.step({...wait,timeoutMs:1}),/timeoutMs/);
+  const p=h.s.step(wait);h.s.close();await p;a.equal(h.sent.length,0);
+});
+test('late card settlement after 22 stale hand reads',async()=>{
+  const h=bench();await h.s.step(state);h.play=()=>submitted;
+  h.onRead=(b,i)=>{if(i===23){b.fight.hand.shift();b.fight.energy--;b.fight.discard++;}};
+  a.match(await h.s.step(one),/已结算/);a.equal(h.sent.length,1);a.ok(h.s.stats().reads>22);
+});
+test('a teammate healing does not settle an outstanding reward',async()=>{
+  const h=bench();Object.assign(h.b,{screen:'Overlay',fight:null,menu:{choices:[{kind:'take',rewardId:3,text:'奖励',tips:[]}],info:[]}});
+  await h.s.step(state);h.click=()=>{h.b.party[0].stats.hp++;return submitted;};
+  a.match(await h.s.step({tool:'spire_action',choice:'take1'}),/结果未知/);a.equal(h.sent.length,1);a.equal(h.s.stats().settled,0);
+});
+test('unknown and stale are distinct; no resend',async()=>{
+  for(const status of ['stale','unknown']){
+    const h=bench();h.play=()=>({v:1,status});await h.s.step(state);
+    a.match(await h.s.step(one),status==='stale'?/未提交/:/结果未知/);a.equal(h.sent.length,1);
+  }
+});
+test('extra draw: continue by instance but do not auto end',async()=>{
+  const h=bench();h.b.fight.actionScope=true;
+  h.after=b=>{if(h.sent.length===1)b.fight.hand.unshift({...b.fight.hand[0],instance:99});};
+  const result=await h.s.step(combo(code(await h.s.step(state))));
+  a.deepEqual(h.sent.map(x=>x.card),[1,2]);a.equal(h.b.fight.hand[0].instance,99);a.match(result,/未提交结束/);
+});
+test('replacement, cost change or dead target stops a plan',async()=>{
+  for(const edit of [f=>f.hand[0].instance=42,f=>f.hand[0].cost='2',f=>f.enemies[0].targetable=false]){
+    const h=bench();h.b.fight.actionScope=true;h.after=b=>edit(b.fight);
+    await h.s.step(combo(code(await h.s.step(state))));a.equal(h.sent.length,1);
+  }
+});
+test('orbs, compact dictionary, full and inspect',async()=>{
+  const h=bench(),f=h.b.fight;f.actionScope=true;
+  f.orbs={capacity:1,right:1,slots:[{name:'雷',passive:3,evoke:8}]};
+  const first=await h.s.step(state);a.match(first,/雷3\/8.*挤出1.*最右1/);a.match(first,/施加 2/);
+  f.orbs.right=null;f.orbs.slots[0].evoke=10;
+  const second=await h.s.step(state);a.match(second,/雷3\/10.*最右未核实/);a.doesNotMatch(second,/施加 2/);
+  f.hand[0].body='施加 3 易伤。';a.match(await h.s.step(state),/施加 3/);
+  a.match(await h.s.step({...state,full:true}),/施加 2/);
+  a.match(await h.s.step({tool:'spire_inspect',name:'测试牌'}),/施加 3/);
+});
+test('compact potions preserve every code',async()=>{
+  const h=bench(3);h.b.fight.actionScope=true;
+  const choices=h.b.menu.choices;
+  for(let i=1;i<=3;i++)choices.push({kind:'use',text:'使用药水1 力量 → '+i+'号位',tips:[]});
+  choices.push({kind:'discard',text:'丢弃药水1 力量',tips:[]});
+  a.match(await h.s.step(state),/药水1 力量 → P1:use2\/P2:use3\/P3:use4\/丢:discard5/);
+  a.match(await h.s.step({...state,full:true}),/use3 · 使用药水1 力量 → 2号位/);
+});
+function party(){
+  const inbox={v:1,status:'ok',seat:2,size:2,run:'f'.repeat(32),lines:[]},sent=[];
+  const h=bench(2,2,{team:async()=>inbox,say:async q=>{sent.push(q);return submitted;}});
+  return {h,inbox,sent};
+}
+test('new chat interrupts waiting; old history and local echo do not',async()=>{
+  const {h,inbox,sent}=party();idle(h);await h.s.step(state);
+  inbox.lines.push({id:1,seat:2,name:'星',text:'你好',ai:true});
+  const p=h.s.step(wait);
+  a.match(await h.s.step({tool:'spire_say',name:'甲',text:'配合一下'}),/已提交/);
+  a.equal(sent[0].name,'甲');
+  inbox.lines.push({id:2,seat:1,name:'乙',text:'收到',ai:false});
+  const reply=await p;a.match(reply,/新队聊/);a.match(reply,/乙/);a.doesNotMatch(reply,/你好/);
+  const history=await h.s.step({tool:'spire_chat',before:2});
+  a.match(history,/你好/);a.doesNotMatch(history,/收到/);
+  a.doesNotMatch(await h.s.step(state),/收到/);a.equal(h.sent.length,0);
+});
+test('independent named chat during a pending action',async()=>{
+  const {h,sent}=party();let go;h.play=()=>new Promise(r=>go=r);
+  await h.s.step(state);const p=h.s.step(one);
+  a.match(await h.s.step({tool:'spire_say',text:'等一下',name:'小星'}),/已提交/);
+  a.match(await h.s.step({tool:'spire_say',text:'A',name:'X\nY'}),/未发/);
+  await h.s.step({tool:'spire_say',text:'B'});
+  a.equal(sent[1].name,'小星');a.equal(sent.length,2);
+  a.match(await h.s.step(one),/不排队/);go({v:1,status:'unknown'});await p;a.equal(h.sent.length,1);
+});
+test('notes survive acts and same-run reattach, not seat or run change',async()=>{
+  const dir=fs.mkdtempSync(p.join(require('node:os').tmpdir(),'spire-note-test-'));
+  const notes={tool:'spire_notes'};
+  const h=bench(2,2,{notesRoot:dir});await h.s.step(state);
+  await h.s.step({...notes,text:'停止扩充'});h.b.act++;a.match(await h.s.step({...state,full:true}),/停止扩充/);
+  h.s.close();
+  for(const [seat,ch,expect] of [[1,'f',false],[2,'b',false],[2,'f',true]]){
+    const x=bench(2,seat,{notesRoot:dir});x.b.run=ch.repeat(32);await x.s.step(state);
+    a.equal((await x.s.step(notes)).includes('停止扩充'),expect);
+    a.match(await x.s.step({...notes,text:'好'.repeat(601)}),/600/);
+    x.s.close();
+  }
+  for(const f of fs.readdirSync(dir))fs.unlinkSync(p.join(dir,f));fs.rmdirSync(dir);
+});
+test('local pending receipt is visible, metrics hold counts but never text',async()=>{
+  const h=bench();await h.s.step(state);
+  let release,started;
+  const ready=new Promise(r=>started=r);
+  h.reader.pause=()=>new Promise(r=>{release=r;started();});
+  const pending=h.s.step(one);
+  await ready;a.equal(h.s.stats().receipt,'已受理待结算');
+  h.reader.pause=async()=>{};release();await pending;
+  const m=h.s.metrics();a.equal(m.length,1);a.equal(m[0].submitted,1);a.equal(m[0].receipt,'已结算');
+  a.ok(m[0].outputBytes>0);a.doesNotMatch(JSON.stringify(m),/测试牌|spire_play|木桩/);
+});
+test('decision waiting: own vote and enemy turns stay quiet, manual problem wakes',()=>{
+  const {decision}=require('../host/decisions');
+  const b=sample();b.fight=null;b.screen='Map';
+  b.menu={choices:[{kind:'map',text:'行1列1'}],info:['1号位已投 行1列1']};
+  a.equal(decision(b),'选择');b.menu.info.push('2号位已投 行1列1');a.equal(decision(b),'');
+  b.menu={choices:[],info:['当前覆盖页不支持操作']};a.match(decision(b),/人工/);
+  const c=sample();c.fight.side='Enemy';c.fight.ready=true;a.equal(decision(c),'');
+});
+test('chat wire is separate, typed and bounded',async()=>{
+  const {say}=require('../host/zhiwei-spire-pipe'),{EventEmitter}=require('node:events');
+  const socket=new EventEmitter();let line='';
+  socket.destroy=()=>{};socket.write=chunk=>{line=String(chunk);queueMicrotask(()=>socket.emit('data',Buffer.from('{"v":1,"status":"submitted"}\n')));};
+  const msg={name:'甲',text:'晚点打',run:'a'.repeat(32),seat:2,size:3};
+  const p=say(msg,undefined,()=>socket);socket.emit('connect');await p;
+  a.equal(line,'S2 '+msg.run+' 3 2 '+Buffer.from(msg.name).toString('base64')+' '+Buffer.from(msg.text).toString('base64')+'\n');
+  a.throws(()=>say({...msg,seat:4}));a.throws(()=>say({...msg,name:'abcd [AI]'}));
 });

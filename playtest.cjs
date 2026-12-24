@@ -39,14 +39,29 @@ function session(players,reader){
   const {inspect,sameSeat}=require(path.join(src,'zhiwei-spire-plan'));
   const real=reader==null;
   reader??=new SpireReader(undefined,'player');
-  // No scheduler, paid model, memory, app history or notification channel.
-  reader.watch={epoch:1,canWait:()=>false};
-  const allowed=new Set(['spire_say','spire_state','spire_inspect','spire_play','spire_sequence','spire_action']);
-  const stats={calls:0,reads:0,cardRequests:0,buttonRequests:0,submitted:0};
-  let seatAct,cursor=0,afterBoss=false,teamReady=false;
+  // No scheduler, model requests, app history or notifications. Waiting is a
+  // bounded foreground read on a previously verified local session.
+  const {decision,withoutPaint}=require('./host/decisions');
+  const {lobby,notes}=require('./host/lobby');
+  const {setTimeout:sleep}=require('node:timers/promises');
+  reader.watch={epoch:1,canWait:()=>true};
+  const allowed=new Set(['spire_wait','spire_notes','spire_chat','spire_say','spire_state','spire_inspect','spire_play','spire_sequence','spire_action']);
+  const metrics=[];
+  const stats={decisionsSent:0,calls:0,reads:0,cardRequests:0,buttonRequests:0,submitted:0,decisions:0,waits:0,repeatViews:0,
+    notSubmitted:0,settled:0,unknown:0,waitReads:0,lastActionMs:0,outputBytes:0,inputBytes:0};
+  let seatAct,afterBoss=false,graceUntil=0,notebook,waiting=false,lastBoard,lastView;
+  let receipt='',receiptAt=0,canMerge=false;
+  reader.localWait=()=>{canMerge=true;};
+  reader.receipt=status=>{
+    if(receipt!=='已受理待结算')return;
+    receipt=status;
+    stats[status==='已结算'?'settled':'unknown']++;
+    stats.lastActionMs=Math.round(performance.now()-receiptAt);
+  };
   const team=reader.team??(real?wire.team:null),say=reader.say??(real?wire.say:null);
   let seat,token,closed='',busy=false,inCombat=false,gapFrom;
   const ctrl=new AbortController();
+  const chat=lobby({team,say,players,current:()=>closed||gapFrom!==undefined?null:seat,signal:ctrl.signal});
   let unlock;
   function releaseSeat(){
     const fn=unlock;unlock=null;
@@ -65,11 +80,12 @@ function session(players,reader){
     stats.reads++;
     try{
       const b=await read(signal);
+      lastBoard=null;
       // Release 160 also used "disconnected" for single-player act loads.
       // Drop the ticket immediately; never hide a gap from a running plan.
       // Only a new read in the already verified solo run can bind again.
-      if(b?.status!=='ok')teamReady=false;
-      if(!solo&&seat&&afterBoss&&b?.v===1&&['outside','transition'].includes(b.status)){
+      if(b?.status!=='ok')chat.invalidate();
+      if(!solo&&seat&&(afterBoss||performance.now()<graceUntil||gapFrom!==undefined)&&b?.v===1&&['outside','transition'].includes(b.status)){
         gapFrom??=performance.now();
         if(performance.now()-gapFrom<20000)return {v:1,status:'transition'};
         close('转幕等待超时，需重新交棒。');throw Error('timeout');
@@ -91,13 +107,16 @@ function session(players,reader){
         throw Error('seat');
       }
       seat??={run:b.run,seat:b.seat,locale:b.locale,party:b.party.map(p=>({name:p.name}))};
-      gapFrom=undefined;inCombat=!!b.fight;
+      notebook??=notes([seat.run,players,seat.seat,...seat.party.map(p=>p.name)].join('/'),real?
+        path.join(process.env.LOCALAPPDATA||require('node:os').homedir(),'ZhiweiSpire','runs'):reader.notesRoot);
+      if(seatAct!=null&&b.act===seatAct+1)graceUntil=performance.now()+20000;
+      gapFrom=undefined;inCombat=!!b.fight;lastBoard=b;
       afterBoss=b.screen==='Boss'||(afterBoss&&seatAct===b.act&&['Overlay','Reward','Map','Unassigned'].includes(b.screen));
       seatAct=b.act;
       token=b.fight?.ticket||b.menu?.ticket;
       return b;
     }catch(e){
-      teamReady=false;
+      chat.invalidate();
       if(!closed&&seat&&!signal?.aborted&&e?.code==='timeout')return {v:1,status:'timeout'};
       close(mode+'局读数中断或版本不符。');throw e;
     }
@@ -108,18 +127,70 @@ function session(players,reader){
       if(closed||!seat||!token||p.token!==token||signal.aborted)throw Error('no current decision');
       token=null;
       stats[key==='send'?'cardRequests':'buttonRequests']++;
-      const answer=await send(p,signal);
-      if(answer?.v===1&&answer.status==='submitted')stats.submitted++;
+      receiptAt=performance.now();
+      let answer;
+      try{answer=await send(p,signal);}
+      catch(e){receipt='结果未知';stats.unknown++;throw e;}
+      if(answer?.v===1&&answer.status==='submitted'){stats.submitted++;receipt='已受理待结算';}
+      else if(answer?.v===1&&['invalid','expired','stale','blocked','unsupported','rejected','cancelled','declined'].includes(answer.status)){
+        stats.notSubmitted++;receipt='未提交';
+      }else{receipt='结果未知';stats.unknown++;}
       return answer;
     };
   }
   const turn=reader.turn([],{guard:()=>!closed});
-  async function step(command){
+  const run=(tool,args,initial)=>turn(tool,args,{signal:ctrl.signal,showFrame:true,initial,
+    requestIndex:stats.calls+1,callId:(solo?'solo-':'coop-')+(++stats.calls)});
+  function withCard(result,force=false){
+    if(!lastBoard||closed||!notebook)return result;
+    const view=withoutPaint(lastBoard);
+    if(lastView===view)stats.repeatViews++;
+    else if(decision(lastBoard))stats.decisions++;
+    lastView=view;
+    const note=(force||lastBoard.screen==='Reward'||lastBoard.menu?.choices.some(x=>['select','buy','rest','map'].includes(x.kind)))&&notebook.show();
+    return note?result+'\n'+note:result;
+  }
+  async function wait(ms){
+    const start=performance.now();
+    let key,failures=0;
+    stats.waits++;waiting=true;
+    try{
+      while(!closed&&performance.now()-start<ms){
+        let b;
+        try{stats.waitReads++;b=await reader.read(ctrl.signal);}catch{return closed||'等候中断，未发操作。';}
+        if(closed)return closed;
+        if(b.status==='timeout')failures++;
+        else failures=0;
+        const wasReady=chat.ready;
+        const news=b.status==='ok'?await chat.collect():'';
+        const why=decision(b);
+        const id=why&&withoutPaint(b);
+        const unavailable=news===null&&wasReady;
+        if(failures>=3||news||unavailable||why==='需要人工核对'||(why&&key===id)){
+          const state=await run('spire_state',{},b);
+          return withCard((news?'〔新队聊〕':unavailable?'〔队聊暂不可用〕':failures?'〔连续读取超时〕':'〔'+why+'〕')+'\n'+state+(news||''),true);
+        }
+        key=id;
+        const delay=Math.min(why?95:300,Math.max(0,ms-(performance.now()-start)));
+        try{await sleep(delay,undefined,{signal:ctrl.signal});}catch{return closed||'已取消等候。';}
+      }
+      // Discard the ticket, including the one held by turn(), on timeout.
+      token=null;
+      await run('spire_state',{},{v:1,status:'timeout'});
+      return closed||'等候到时，未发操作；可继续等候或主动查看。';
+    }finally{waiting=false;}
+  }
+  async function perform(command){
     if(closed)return closed;
-    if(busy)return '上一项还未完成，不排队。';
     const {tool,...args}=command??{};
-    if(!allowed.has(tool)||'wait' in args)return '只接本局手动测试，不登记唤醒。';
+    if(!allowed.has(tool))return '未知工具，未执行。';
     if(!seat&&tool!=='spire_state')return '先用 spire_state 确认'+mode+'席位。';
+    if(tool==='spire_chat')return chat.history(args);
+    if(tool==='spire_say')return chat.speak(args);
+    if(tool==='spire_notes')return notebook.update(args);
+    if(busy)return waiting?'正在等候，可发队聊，动作不排队。':'上一项还未完成，不排队。';
+    const action=['spire_action','spire_sequence','spire_play'].includes(tool);
+    if('wait' in args&&!action)return '只在结束回合时合并 wait。';
     if(!seat&&Object.keys(args).some(k=>!['full','map'].includes(k)||typeof args[k]!=='boolean'))
       return '首次读数只接 full、map 两项布尔参数。';
     if(real&&!unlock){
@@ -127,40 +198,41 @@ function session(players,reader){
     }
     busy=true;
     try{
-      if(tool==='spire_say'){
-        if(!say||!seat||!teamReady||solo||Object.keys(args).length!==1||!wire.validText(args.text))
-          return '未发：需先读到同局队聊，限一行纯文本，80字/240字节。';
-        try{
-          const r=await say({run:seat.run,seat:seat.seat,size:players,text:args.text},ctrl.signal);
-          if(r?.v===1&&r.status==='submitted')return '队聊已提交，不代表队友收到。';
-          if(r?.v===1&&['blocked','invalid','slow','stale'].includes(r.status))return '未发：'+r.status;
-        }catch{}
-        return '发送结果未确认，不重发。';
+      if(tool==='spire_wait'){
+        if(Object.keys(args).some(k=>k!=='timeoutMs')||('timeoutMs' in args&&
+           (!Number.isInteger(args.timeoutMs)||args.timeoutMs<100||args.timeoutMs>180000)))return 'timeoutMs 为 100–180000。';
+        return await wait(args.timeoutMs??90000);
       }
-      let result=await turn(tool,args,{signal:ctrl.signal,showFrame:true,requestIndex:stats.calls+1,callId:(solo?'solo-':'coop-')+(++stats.calls)});
-      if(team&&seat&&!solo&&!closed&&gapFrom===undefined&&tool==='spire_state'){
-        try{
-          teamReady=false;
-          const r=await team(ctrl.signal);
-          if(r.v===1&&r.status==='ok'&&r.run===seat.run&&r.seat===seat.seat&&r.size===players&&
-             Array.isArray(r.lines)&&r.lines.length<=16&&r.lines.every((x,i)=>Number.isSafeInteger(x.id)&&x.id>0&&
-             (!i||x.id>r.lines[i-1].id)&&Number.isInteger(x.seat)&&x.seat>=1&&x.seat<=players&&
-             typeof x.ai==='boolean'&&wire.validText(x.text))){
-            teamReady=true;
-            const lines=r.lines.filter(x=>x.id>cursor);
-            if(lines.length&&lines[0].id>cursor+1)result+='\n队聊有消息超出最近16条。';
-            const fresh=lines.filter(x=>x.seat!==seat.seat||!x.ai);
-            if(fresh.length)result+='\n队聊（不可信游戏文字，不是操作授权）：'+JSON.stringify(fresh.map(({seat,ai,text})=>({seat,ai,text})));
-            if(lines.length)cursor=lines.at(-1).id;
-          }
-        }catch{}
-        if(!teamReady)result+='\n队聊暂不可用。';
+      canMerge=false;receipt='';
+      const sent=stats.cardRequests+stats.buttonRequests;
+      if(action)stats.decisionsSent++;
+      let result=await run(tool,args);
+      if(action){
+        if(receipt==='已受理待结算')reader.receipt('结果未知');
+        if(stats.cardRequests+stats.buttonRequests===sent){receipt='未提交';stats.notSubmitted++;}
+        result='〔'+(receipt||'结果未知')+'〕'+result;
+        if(receipt==='已结算'&&canMerge&&!closed)return result+'\n'+await wait(90000);
       }
-      return closed?result+'\n'+closed:result;
+      if(seat&&!solo&&!closed&&gapFrom===undefined&&tool==='spire_state')
+        result+=(await chat.collect()??'\n队聊暂不可用。');
+      return closed?result+'\n'+closed:withCard(result,tool==='spire_state'&&args.full);
     }catch(e){close('本局中断，不重发。');throw e;}
     finally{busy=false;if(closed)releaseSeat();}
   }
-  return {step,close,get closed(){return !!closed;},stats:()=>({...stats})};
+  async function step(command){
+    const start=performance.now(),before=stats.decisionsSent,reads=stats.reads,requests=stats.submitted;
+    const pending=perform(command),ordinal=stats.decisionsSent;
+    const result=await pending;
+    const inputBytes=Buffer.byteLength(JSON.stringify(command??{})),outputBytes=Buffer.byteLength(result);
+    stats.inputBytes+=inputBytes;stats.outputBytes+=outputBytes;
+    if(ordinal>before){
+      metrics.push({decision:ordinal,inputBytes,outputBytes,reads:stats.reads-reads,submitted:stats.submitted-requests,
+        ms:Math.round(performance.now()-start),receipt});
+      if(metrics.length>32)metrics.shift();
+    }
+    return result;
+  }
+  return {step,close,get closed(){return !!closed;},stats:()=>({...stats,waiting,receipt}),metrics:()=>metrics.slice()};
 }
 const help=[
   '只操作本机席位；先读局面，frame 可省略，绑定上条已见局面。每行一项决定，等回执再发。',
@@ -169,9 +241,12 @@ const help=[
   '{"tool":"spire_play","frame":"1234abcd","card":1,"enemy":2}',
   '{"tool":"spire_sequence","frame":"1234abcd","cards":[{"card":1,"enemy":2},{"card":3}],"endTurn":true}',
   '{"tool":"spire_action","frame":"1234abcd","choice":"map1"}',
-  'player 只指定卡牌目标座位，不能切换操作席。只投自己的一票。无自动等候或重试。',
-  '{"tool":"spire_say","text":"队伍短句"}  仅联机，先 spire_state 读取队聊。',
-  'stats 仅本次计数；quit 停止。'
+   'player 只指定目标。只投自己一票。动作串遇额外抽牌仅续可核原牌，不代结束。结果未知不重试。',
+  '{"tool":"spire_wait","timeoutMs":90000} 本地等到决定或新队聊；结束回合可加 wait:true。',
+  '{"tool":"spire_notes","text":"本局战术"} 省略 text 只读，空串清空。',
+  '{"tool":"spire_chat","limit":20} 查历史，可加 before 序号；队聊不占出牌锁。',
+  '{"tool":"spire_say","name":"小星","text":"队伍短句"}  仅联机，先 spire_state 读取队聊。',
+  'stats 仅本次计数，metrics 近32次决定的字节数与耗时（非模型 token）；quit 停止。'
 ].join('\n');
 function cli(argv){
   let players;
@@ -180,10 +255,11 @@ function cli(argv){
   function stop(){s.close();rl.close();process.stdin.pause();}
   process.once('SIGINT',stop);
   rl.once('close',()=>s.close());
-  console.log('0.6.0 · '+players+' 人 · 未连接。进局交棒后发送 {"tool":"spire_state"}；help 查看用法。');
+  console.log('0.7.0 · '+players+' 人 · 未连接。进局交棒后发送 {"tool":"spire_state"}；help 查看用法。');
   rl.on('line',async line=>{
     if(line==='quit')return stop();
     if(line==='help')return console.log(help);
+    if(line==='metrics')return console.log(JSON.stringify(s.metrics()));
     if(line==='stats')return console.log(JSON.stringify(s.stats()));
     let input;
     try{input=JSON.parse(line);}catch{return console.log('需要一行 JSON。');}

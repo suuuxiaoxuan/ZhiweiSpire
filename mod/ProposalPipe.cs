@@ -18,6 +18,7 @@ internal sealed class ProposalPipe
     internal const string DirectName = "ZhiweiSpire.Direct.v1";
     internal sealed record Request(string Token, int Card, int Enemy, int Player, bool Direct = false, int Option = 0)
     {
+        internal string? Nick {get;init;}
         internal string? Say {get;init;}
         internal readonly TaskCompletionSource<string> Reply = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal long Deadline { get; init; } = Environment.TickCount64 + (Direct ? 2000 : 30000);
@@ -33,6 +34,7 @@ internal sealed class ProposalPipe
         }
     }
 
+    internal bool ChatOnly {get;init;}
     private Request? pending;
     internal Request? Take() => Interlocked.Exchange(ref pending, null);
 
@@ -40,6 +42,12 @@ internal sealed class ProposalPipe
     {
         if (direct)
         {
+            if(line.StartsWith("S2 ",StringComparison.Ordinal)){
+                var named=Regex.Match(line,@"\AS2 ([a-f0-9]{32}) ([2-4]) ([1-4]) ([A-Za-z0-9+/=]{4,64}) ([A-Za-z0-9+/=]{4,320})\n\z");
+                if(!named.Success || Talk.Decode(named.Groups[4].Value) is not {} nick || !Talk.Nick(nick) ||
+                   Talk.Decode(named.Groups[5].Value) is not {} content)return null;
+                return new Request(named.Groups[1].Value,int.Parse(named.Groups[2].Value),0,int.Parse(named.Groups[3].Value),true){Say=content,Nick=nick};
+            }
             if(line.StartsWith("S1 ",StringComparison.Ordinal)){
                 var say=Regex.Match(line,@"\AS1 ([a-f0-9]{32}) ([2-4]) ([1-4]) ([A-Za-z0-9+/=]{4,320})\n\z");
                 if(!say.Success || Talk.Decode(say.Groups[4].Value) is not {} text)return null;
@@ -64,7 +72,7 @@ internal sealed class ProposalPipe
     {
         using var read = CancellationTokenSource.CreateLinkedTokenSource(stop);
         read.CancelAfter(1500);
-        byte[] buffer = new byte[384];
+        byte[] buffer = new byte[448];
         int length = 0;
         while (length < buffer.Length)
         {
@@ -74,7 +82,7 @@ internal sealed class ProposalPipe
             if (Array.IndexOf(buffer, (byte)10, 0, length) >= 0) break;
         }
         var req = Parse(Encoding.ASCII.GetString(buffer, 0, length), direct);
-        if (req == null) return "invalid";
+        if (req == null || ChatOnly && req.Say==null) return "invalid";
         using var monitor = CancellationTokenSource.CreateLinkedTokenSource(stop);
         using var registration = stop.Register(() => req.Withdraw("cancelled"));
         var closed = pipe.ReadAsync(new byte[1].AsMemory(), monitor.Token).AsTask();

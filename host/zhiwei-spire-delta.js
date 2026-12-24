@@ -111,6 +111,7 @@ function describe(board,events,id,full) {
     if(a.round!==b.round)heading='第'+b.round+'回合 '+b.phase;
     else if(phase)heading=b.phase;
     actors(a.actors,b.actors,out);
+    if(a.orbs!==b.orbs)out.push(b.orbs||'球：当前无读数');
     if(b.resources)resources(a.resources,b.resources,out);
     if(b.hand){
       // Only elide a previously delivered, byte-identical explanation. Keep

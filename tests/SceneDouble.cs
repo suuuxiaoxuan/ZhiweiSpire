@@ -66,6 +66,10 @@ namespace Godot {
 namespace MegaCrit.Sts2.Core.Modding {public class ModInitializerAttribute:Attribute{public ModInitializerAttribute(string s){}}}
 namespace MegaCrit.Sts2.Core.Localization {public class LocManager {public static LocManager Instance=new();public string Language=>"zhs";}}
 namespace MegaCrit.Sts2.Core.Nodes {public partial class NRun {public static NRun Instance=new();}}
+namespace MegaCrit.Sts2.Core.Nodes.Orbs {
+    public class NOrbManager:CanvasItem{public bool IsLocal=true;}
+    public class NOrb:CanvasItem{public OrbModel Model;public Vector2 GlobalPosition; }
+}
 namespace MegaCrit.Sts2.Core.Nodes.Screens.CardSelection {public partial class NCardRewardSelectionScreen:CanvasItem{}}
 namespace MegaCrit.Sts2.Core.Nodes.Screens.Map {public partial class NMapScreen:CanvasItem {public static NMapScreen Instance=new(); public bool IsOpen;}}
 namespace MegaCrit.Sts2.Core.Nodes.Screens.Overlays {public class NOverlayStack {public static NOverlayStack Instance=new();public object overlay; public object Peek()=>overlay;}}
@@ -121,6 +125,8 @@ namespace MegaCrit.Sts2.Core.Entities.Cards {
 }
 namespace MegaCrit.Sts2.Core.Models {
     public class Text {public string value; public string GetFormattedText()=>value;}
+    public class OrbQueue {public int Capacity; public List<OrbModel> Orbs=new();}
+    public class OrbModel {public Text Title=new(){value="雷"}; public decimal PassiveVal=3,EvokeVal=8;public Player Owner;}
     public class PowerModel {
         public string Id=>"SYNTHETIC"; public bool IsVisible=true;
         public Text Title=new(){value="易伤"},SmartDescription=new(){value="本次 2"},DynamicDescription=new();
@@ -157,6 +163,8 @@ namespace MegaCrit.Sts2.Core.Entities.Players {
         public Creature Character=new(),Creature=new();
         public List<PowerModel> Potions=new(),Relics=new();
         public Creature pet;public Creature GetPet<T>()=>pet;public Player local;
+        public int AvailableArrowCount;
+        public OrbQueue OrbQueue=new();
         public Player PlayerCombatState=>local??throw new Exception("remote hand touched");
         public PlayerTurnPhase Phase=PlayerTurnPhase.Play;
         public int Energy=2,MaxEnergy=3,Stars;

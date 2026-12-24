@@ -171,6 +171,10 @@ function render(board,name,args,id,events,notice,prefix,cached) {
     const current=[...board.glossary.values()].filter(t=>t.name===q);
     const details=[...(board.details.get(q)||[])];
     const past=!current.length&&!details.length?[...seen.values()].filter(t=>t.name===q):[];
+    if(!details.length&&!current.length){
+      const prior=same.findLast(e=>e.base?.state.hand?.cards.some(c=>c.name===q));
+      if(prior)for(const c of prior.base.state.hand.cards)if(c.name===q)details.push('〔本局曾见，非当前数值〕'+c.line);
+    }
     const matches=current.length?current:past;
     const parts=new Set(details);
     for(const t of matches) {
@@ -183,7 +187,12 @@ function render(board,name,args,id,events,notice,prefix,cached) {
     const view=describe(board,events,id,args.full);
     base=view.base;
     intro=!same.some(e=>e.intro);
-    const badge=view.delta?'〔未列部分同前〕':'〔当前全景〕';
+    const lite=board.brief&&!args.full&&(!view.delta||view.lines.length||view.heading)&&require('./decisions').compact(board,same);
+    if(lite){view.lines=lite.lines;view.heading=lite.heading;}
+    if(!lite&&board.manual&&!args.full){
+      view.lines=view.lines.map(s=>require('./decisions').potionMenu(s.split('\n')).join('\n'));
+    }
+    const badge=lite?'〔战斗〕':view.delta?'〔未列部分同前〕':'〔当前全景〕';
     // Keep the new one-use action code even when the entire board is unchanged.
     const code=view.delta?notice.replace(/（(?:可直接打一张|提议一张，需本机玩家点确认)）$/u,''):notice;
     text=prefix+(intro?primer+'\n':'')+badge+view.heading+(view.heading?code:code.replace(/^｜/,''))
@@ -281,7 +290,7 @@ class SpireReader {
           if(combined&&action&&frame.fight){
             const end=frame.menu?.choices.some(x=>x.kind==='end');
             const options=[action.hand.length&&'可单张或连出',board.codes.length&&'可选一项',
-              end&&(attempt&&this.watch.canWait(frame,epoch)?'结束可同时等候':'当前不可等候，勿填 wait')].filter(Boolean);
+              end&&((manual||attempt)&&this.watch.canWait(frame,epoch)?'结束可同时等候':'当前不可等候，勿填 wait')].filter(Boolean);
             notice='｜局面码 '+action.frame+'（'+options.join('；')+'）';
           }
         }
@@ -297,6 +306,8 @@ class SpireReader {
         // A single local, read-only map bookmark can answer explicit requests
         // outside the map. It is never evidence for suppressing a first view.
         if(this.bookmark?.run!==board.run||this.bookmark.act!==board.act)this.bookmark=null;
+        board.manual=manual;
+        board.brief=manual&&combined&&frame.fight&&(frame.fight.actionScope||frame.fight.orbs||frame.fight.ended);
         board.scoped=combined&&frame.fight?.actionScope===true;
         const {text,event}=render(board,alsoInspect?STATE:name,args,callId,events,notice,prefix,this.bookmark);
         if(event){
@@ -333,11 +344,13 @@ class SpireReader {
         };
         const ctx={
           active,read:()=>this.read(signal),delay:ms=>this.pause?this.pause(ms):plans.pause(ms,undefined,{signal}),
-          canWait:b=>!!attempt&&!!watch?.canWait(b,epoch),
+          manual,receipt:this.receipt,
+          canWait:b=>(manual||!!attempt)&&!!watch?.canWait(b,epoch),
           play:p=>submit('play',p),act:p=>submit('menu',p)
         };
         const finish=async(r,prior)=>{
           if(!active()||!r.board&&!r.refresh)return r.text;
+          if(manual&&r.wait&&this.localWait){this.localWait();return r.text;}
           // A known refusal gets at most one local observation, never another
           // command. A settled action already carries that observation.
           const textBefore=r.text+(r.refresh?'有新码时重新选择，不照旧重发。':'');

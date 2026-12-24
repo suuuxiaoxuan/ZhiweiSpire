@@ -121,12 +121,37 @@ internal static partial class Snapshot
         }catch{return missing;}
     }
 
+    private static RewardTag? openingCards;
+    private static WeakReference<object>? cardRoom;
+    private static bool multipleGroups;
+    private static void Bundles(Menu m,MegaCrit.Sts2.Core.Nodes.Screens.CardSelection.NChooseABundleSelectionScreen screen){
+        m.Info.Add("可见卡包（选一整组）");
+        var bundles=Visible<MegaCrit.Sts2.Core.Nodes.Cards.NCardBundle>(screen).OrderBy(x=>x.GlobalPosition.X).ToArray();
+        int i=0;
+        foreach(var group in bundles){
+            ++i;
+            if(!Enabled(group.Hitbox)||!group.HasConnections(MegaCrit.Sts2.Core.Nodes.Cards.NCardBundle.SignalName.Clicked))continue;
+            var shown=group.CardNodes.Where(n=>Shown(n)&&n.Visibility==ModelVisibility.Visible&&n.Model!=null).ToArray();
+            if(shown.Length==0||shown.Length!=group.Bundle.Count||
+               !group.Bundle.All(c=>shown.Count(n=>ReferenceEquals(n.Model,c))==1))continue;
+            var cards=shown.Select(n=>Describe(n.Model!,false,false)).ToArray();
+            foreach(var n in shown)m.Keys.Add(n.Model!);
+            m.Add("select","卡包"+i+" · "+string.Join(" / ",cards.Select(Face)),group,group.Hitbox,()=>{
+                if(group.EmitSignal(MegaCrit.Sts2.Core.Nodes.Cards.NCardBundle.SignalName.Clicked,group)!=Error.Ok)
+                    throw new InvalidOperationException();
+            },cards.SelectMany(c=>c.Tips).Distinct().Take(24).ToArray());
+        }
+        foreach(var ok in Visible<NConfirmButton>(screen))Button(m,ok,screen,"confirm","确认卡包 "+Caption(ok));
+        foreach(var back in Visible<NBackButton>(screen))Button(m,back,screen,"back","返回 "+Caption(back));
+        if(!m.HasActions)m.Info.Add("卡包尚未完整显示或无法核对，请人工查看。");
+    }
     private static NRestSiteRoom? mendRoom;
     private static Player? mendPlayer;
     private static NTargetManager? mendTarget;
     private static object? mendFrame;
     private static Menu NewMenu(RunState run,Player me,object room,object? overlay,bool map)
     {
+        if(cardRoom==null||!cardRoom.TryGetTarget(out var previous)||!ReferenceEquals(previous,room)){cardRoom=new(room);openingCards=null;multipleGroups=false;}
         var m=new Menu();
         m.Keys.Add(run);m.Keys.Add(me);m.Keys.Add(room);
         foreach(var p in run.Players){m.Keys.Add(p);m.Keys.Add(p.Creature);}
@@ -179,20 +204,36 @@ internal static partial class Snapshot
                 if(!ReferenceEquals(overlay,top)){m.Stop("等待前台界面稳定。");return m;}
                 if(top is NRewardsScreen prizes)
                 {
+                    m.RewardPage=true;
                     m.Info.Add("战后奖励（每项分别决定）");
+                    multipleGroups=Visible<NRewardButton>(prizes).Count(b=>Enabled(b)&&b.Reward is MegaCrit.Sts2.Core.Rewards.CardReward card &&
+                        !card.SuccessfullySelected&&ReferenceEquals(card.Player,me))>1;
                     foreach(var b in Visible<NRewardButton>(prizes))
                     {
                         if(prizes.IsComplete || !Enabled(b) || b.Reward is not {} reward || !ReferenceEquals(reward.Player,me) ||
                            reward.SuccessfullySelected)continue;
                         // Do not read a card-reward's cards until its selection screen opens.
                         var name=Format(()=>reward.Description.GetFormattedText());
-                        if(name.Length>0)Button(m,b,reward,"take",name,Tips(()=>reward.HoverTips));
+                        if(name.Length>0){
+                            var tag=RewardIdentity(reward);
+                            var cards=reward is MegaCrit.Sts2.Core.Rewards.CardReward;
+                            m.Add("take",name+(tag.Viewed?"〔已查看〕":""),b,reward,()=>{
+                                openingCards=cards?tag:null;
+                                b.ForceClick();
+                            },Tips(()=>reward.HoverTips),tag.Id);
+                        }
                     }
                     foreach(var b in Visible<NProceedButton>(prizes))Proceed(m,b);
                     Potions(m,me,run,null);
                 }
-                else if(top is NCardRewardSelectionScreen or NChooseACardSelectionScreen or NCardGridSelectionScreen)
+                else if(top is NChooseABundleSelectionScreen bundles)Bundles(m,bundles);
+                else if(top is NCardRewardSelectionScreen or NChooseACardSelectionScreen or NCardGridSelectionScreen){
+                    if(top is NCardRewardSelectionScreen){
+                        m.RewardPage=true;
+                        if(openingCards!=null){openingCards.Viewed=true;openingCards=null;}
+                    }
                     SelectCards(m,top);
+                }
                 else m.Stop("当前覆盖页不支持操作，未触及下层房间。");
                 return m;
             }
@@ -424,7 +465,13 @@ internal static partial class Snapshot
         }
         var controls=preview?previews[0]!:screen;
         foreach(var alt in Visible<NCardRewardAlternativeButton>(controls))
-            Button(m,alt,screen,"alternative",Caption(alt));
+        {
+            var text=Caption(alt);
+            if(screen is NCardRewardSelectionScreen&&multipleGroups&&
+                (text.Contains("跳过")||text.Equals("Skip",StringComparison.OrdinalIgnoreCase)))
+                text="返回奖励列表（多组；不代表已跳过全部）";
+            Button(m,alt,screen,"alternative",text);
+        }
         foreach(var skip in Visible<NChoiceSelectionSkipButton>(controls))
             Button(m,skip,screen,"skip","跳过 "+Caption(skip));
         foreach(var ok in Visible<NConfirmButton>(controls))
@@ -447,8 +494,11 @@ internal static partial class Snapshot
             var run=manager.DebugOnlyGetState()!;
             for(int i=0;i<run.Players.Count;i++)
                 if(cm.IsPlayerReadyToEndTurn(run.Players[i]))m.Info.Add($"{i+1}号位已结束回合");
-            if(me.Character is Fool && Visible<NFoolCombatUi>(room.Ui).Any())
+            if(me.Character is Fool && Visible<NFoolCombatUi>(room.Ui).Any()){
                 m.Info.Add("旋律："+MelodyCmd.MelodyCount(me));
+                if(Visible<NFoolArrowUi>(room.Ui).Any()&&me.PlayerCombatState is {} local)
+                    m.Info.Add("可用箭矢："+local.AvailableArrowCount);
+            }
             if(cm.IsPaused || !me.Creature.IsAlive || hand.InCardPlay || !Shown(hand))return;
             if(selecting)
             {

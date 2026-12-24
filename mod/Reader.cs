@@ -36,6 +36,7 @@ public static class Reader
     private static readonly FramePipe Inbox = new();
     private static readonly FramePipe Feed = new();
     private static readonly FramePipe Deck = new();
+    private static readonly ProposalPipe Speech = new(){ChatOnly=true};
     private static readonly ProposalPipe Proposals = new();
     private static readonly CancellationTokenSource Stop = new();
     private static int started;
@@ -66,7 +67,10 @@ public static class Reader
         Snapshot.Mode = Snapshot.InstalledMode(OS.GetCmdlineArgs().Concat(OS.GetCmdlineUserArgs()), OS.GetExecutablePath());
         Snapshot.PlayerOn = Snapshot.Mode == Snapshot.PlayMode.Direct && Snapshot.PlayerOptIn(OS.GetExecutablePath());
         if (Snapshot.PlayerOn)
+        {
             _ = Task.Run(() => Inbox.Serve("ZhiweiSpire.Team.v1", Stop.Token));
+            _ = Task.Run(() => Speech.Serve("ZhiweiSpire.Speech.v2", Stop.Token, direct:true));
+        }
         if (Snapshot.PlayerOn)
             _ = Task.Run(() => Deck.Serve("ZhiweiSpire.Deck.v1", Stop.Token));
         if (Snapshot.Mode == Snapshot.PlayMode.Direct)
@@ -79,6 +83,9 @@ public static class Reader
     private static void Tick()
     {
         Team.Tick();
+        if(Speech.Take() is {} speech){
+            try{speech.Reply.TrySetResult(Team.Speak(speech));}catch{speech.Reply.TrySetResult("unknown");}
+        }
         if(Snapshot.PlayerOn)Inbox.Frame(Team.Read);
         Feed.Frame(Snapshot.Read);
         if (Snapshot.PlayerOn) Deck.Frame(Snapshot.ReadDeck);
@@ -92,6 +99,31 @@ internal static partial class Snapshot
     private sealed class RunTag { public readonly string Token = Guid.NewGuid().ToString("N"); }
     private static readonly ConditionalWeakTable<RunState, RunTag> Tags = new();
     internal static string Tag(RunState run)=>Tags.GetValue(run, _ => new RunTag()).Token;
+    // Queue is ordered by the game's EvokeNext (head), NOT by node enumeration.
+    // Screen-right is only reported if the rendered local slots agree with the queue.
+    private static object? Orbs(Player me,NCombatRoom room){
+        try{
+            var q=me.PlayerCombatState?.OrbQueue;
+            if(q==null||q.Capacity==0)return null;
+            var slots=q.Orbs.ToArray();
+            if(slots.Length>q.Capacity||slots.Any(o=>!ReferenceEquals(o.Owner,me)))return new{unknown=true};
+            int? right=null;
+            try{
+                var ui=Visible<MegaCrit.Sts2.Core.Nodes.Orbs.NOrbManager>(room).SingleOrDefault(x=>x.IsLocal);
+                if(ui!=null&&slots.Length>0){
+                    var nodes=Visible<MegaCrit.Sts2.Core.Nodes.Orbs.NOrb>(ui).Where(n=>n.Model!=null).ToArray();
+                    if(nodes.Length==slots.Length&&slots.All(o=>nodes.Count(n=>ReferenceEquals(n.Model,o))==1)
+                       &&nodes.Select(n=>n.GlobalPosition.X).Distinct().Count()==nodes.Length){
+                        var last=nodes.OrderByDescending(n=>n.GlobalPosition.X).First().Model;
+                        right=Array.FindIndex(slots,o=>ReferenceEquals(o,last))+1;
+                    }
+                }
+            }catch{ /* layout not stable */ }
+            return new{capacity=q.Capacity,right,slots=slots.Select(o=>new{
+                name=Format(()=>o.Title.GetFormattedText()),passive=o.PassiveVal,evoke=o.EvokeVal
+            }).ToArray()};
+        }catch{return new{unknown=true};}
+    }
     private sealed record Tip(string Id, string Name, string Body);
     private sealed record Item(string Name, int? Amount, string Body, Tip[] Tips);
     // Only identify supported counters, never expose arbitrary mod type names.
@@ -327,7 +359,7 @@ internal static partial class Snapshot
                    Shown(node) && ReferenceEquals(node.Entity,pet))
                     osty=Stats(pet,true,EnemyHpShown(node));
             }catch{ /* Pet not rendered yet. */ }
-            fight = new { osty,
+            fight = new { osty, orbs=Orbs(me,board),
                 actionScope = menu?.Scope != null, battle = roster.Id, ticket = view?.Token,
                 proposals = Mode == PlayMode.Confirm, direct = Mode == PlayMode.Direct,
                 round = battle.RoundNumber, side = battle.CurrentSide.ToString(),

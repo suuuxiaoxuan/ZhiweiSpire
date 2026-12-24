@@ -52,7 +52,7 @@ namespace Godot {
         public bool IsActionPressed(string action)=>Pressed && action==Action && Strength>0;}
     public class InputEventAction:InputEvent, IDisposable {public void Dispose(){}}
     public class Label:Control {public string Text;}
-    public class RichTextLabel:CanvasItem {public string GetParsedText()=>"说明";}
+    public class RichTextLabel:Control {public bool BbcodeEnabled,ScrollActive,ScrollFollowing;public string Text;public string GetParsedText()=>"说明";}
 }
 namespace MegaCrit.Sts2.Core.Nodes.GodotExtensions {
     public class NClickableControl:CanvasItem {
@@ -113,7 +113,7 @@ namespace MegaCrit.Sts2.Core.Models {
 }
 namespace MegaCrit.Sts2.Core.Models.Characters {public class Fool:Creature{}}
 namespace MegaCrit.Sts2.Core.Commands {public static class MelodyCmd {public static int MelodyCount(Player p)=>2;}}
-namespace MegaCrit.Sts2.Core.Nodes.Combat {public class NFoolCombatUi:CanvasItem{}}
+namespace MegaCrit.Sts2.Core.Nodes.Combat {public class NFoolCombatUi:CanvasItem{}public class NFoolArrowUi:CanvasItem{}}
 namespace MegaCrit.Sts2.Core.Map {
     public enum MapPointState {Travelable,Traveled,Untravelable}
     public class MapPoint {public (int row,int col) coord;public string PointType="Unknown";public HashSet<MapPoint> Children=new();}
@@ -158,6 +158,7 @@ namespace MegaCrit.Sts2.Core.Nodes.Screens.CardSelection {
         public NCardHolder GetCardHolder(CardModel c)=>children.OfType<NCardHolder>().FirstOrDefault(x=>x.Model==c);
     }
     public class NChooseACardSelectionScreen:CanvasItem{}
+    public class NChooseABundleSelectionScreen:CanvasItem{}
     public class NCardGridSelectionScreen:CanvasItem{}
     public class NDeckCardSelectScreen:NCardGridSelectionScreen{
         public CanvasItem preview;
@@ -173,6 +174,19 @@ namespace MegaCrit.Sts2.Core.Nodes.Screens.CardSelection {
     public class NChoiceSelectionSkipButton:Button{}
 }
 namespace MegaCrit.Sts2.Core.Nodes.Screens {public class NRewardsScreen:CanvasItem{public bool IsComplete;}}
+namespace MegaCrit.Sts2.Core.Rewards {public class CardReward:MegaCrit.Sts2.Core.Nodes.Rewards.Reward{}}
+namespace MegaCrit.Sts2.Core.Nodes.Cards {
+    public class NCardBundle:CanvasItem{
+        public Vector2 GlobalPosition;
+        public Button Hitbox=new();
+        public List<CardModel> Bundle=new();
+        public List<NCardHolder> CardNodes=new();
+        public static class SignalName{ public const string Clicked="Clicked";}
+        public int clicked;
+        public bool HasConnections(string s)=>s==SignalName.Clicked;
+        public Error EmitSignal(string name,NCardBundle bundle){if(bundle!=this||!HasConnections(name))return Error.Failed;clicked++;return Error.Ok;}
+    }
+}
 namespace MegaCrit.Sts2.Core.Nodes.Rewards {
     public class Reward {
         public bool SuccessfullySelected;public Player Player;public Text Description=new(){value="金币"};
@@ -277,7 +291,25 @@ public static class PlayerCases {
         Must(Read().GetProperty("menu").ValueKind==JsonValueKind.Null,"confirm mode upgraded");
         Snapshot.Mode=Snapshot.PlayMode.Direct;
         me.Character=new MegaCrit.Sts2.Core.Models.Characters.Fool();board.Ui.children.Add(new NFoolCombatUi());
+        var arrows=new NFoolArrowUi();board.Ui.children.Add(arrows);me.AvailableArrowCount=6;
         var ready=Read();
+        Must(Menu().GetProperty("info").EnumerateArray().Any(row=>row.GetString()=="可用箭矢：6"),"visible arrow counter");
+        arrows.visible=false;
+        Must(!Menu().GetProperty("info").EnumerateArray().Any(row=>row.GetString().Contains("可用箭矢")),"hidden arrow HUD");
+        var spark=new OrbModel{Owner=me};
+        var ice=new OrbModel{Owner=me,Title=new Text{value="冰"},PassiveVal=2,EvokeVal=5};
+        me.OrbQueue.Capacity=3;me.OrbQueue.Orbs.AddRange(new[]{spark,ice});
+        var localOrbs=new MegaCrit.Sts2.Core.Nodes.Orbs.NOrbManager();
+        localOrbs.children.Add(new MegaCrit.Sts2.Core.Nodes.Orbs.NOrb{Model=ice,GlobalPosition=new(30,0)});
+        localOrbs.children.Add(new MegaCrit.Sts2.Core.Nodes.Orbs.NOrb{Model=spark,GlobalPosition=new(10,0)});
+        board.children.Add(localOrbs);
+        var balls=Read().GetProperty("fight").GetProperty("orbs");
+        Must(balls.GetProperty("right").GetInt32()==2&&balls.GetProperty("slots")[0].GetProperty("evoke").GetInt32()==8,"orb order and rightmost");
+        localOrbs.visible=false;
+        Must(Read().GetProperty("fight").GetProperty("orbs").GetProperty("right").ValueKind==JsonValueKind.Null,"no guessed layout");
+        ice.Owner=other;
+        Must(Read().GetProperty("fight").GetProperty("orbs").GetProperty("unknown").GetBoolean(),"never read foreign orbs");
+        me.OrbQueue=new();board.children.Remove(localOrbs);
         string Status()=>Read().GetProperty("status").GetString();
         manager.NetService.IsGameLoading=true;
         Must(Status()=="transition","loading is not disconnect");
@@ -383,6 +415,13 @@ public static class PlayerCases {
         Must(Index(Menu(),"take")>0&&Index(Menu(),"use")==0,"reward while holding combat potion");
         game.Holders.Clear();p.throwRule=false;
         Stale("take",()=>take.Reward.SuccessfullySelected=true);take.Reward.SuccessfullySelected=false;
+        var savedHp=other.Creature.CurrentHp;
+        other.Creature.CurrentHp=18;
+        var chosen=Get("take");other.Creature.CurrentHp=20;
+        Must(Send(chosen)=="submitted","unrelated teammate healing invalidated local reward");
+        Stale("take",()=>other.Creature.CurrentHp=0);
+        other.Creature.CurrentHp=savedHp;
+        Stale("take",()=>me.Gold++);me.Gold--;
         Use("take",take);Use("skip",skip);
         var drafts=new NCardRewardSelectionScreen();Top(drafts,true);
         var c1=new NCardHolder();var c2=new NCardHolder();var c3=new NCardHolder();
@@ -399,6 +438,20 @@ public static class PlayerCases {
             c1.Hitbox.clicks+c2.Hitbox.clicks+c3.Hitbox.clicks+alt.clicks==0,"reward must select holder, not hitbox");
         Use("alternative",alt);
         var picks=Read();
+        var page=new NChooseABundleSelectionScreen();Top(page,true);
+        var bundle=new MegaCrit.Sts2.Core.Nodes.Cards.NCardBundle();
+        page.children.Add(bundle);bundle.Bundle.Add(c1.Model);bundle.CardNodes.Add(c1);
+        Must(Send(Get("select"))=="submitted"&&bundle.clicked==1,"bundle click");
+        Stale("select",()=>c1.visible=false);
+        Must(Index(Menu(),"select")==0,"hidden bundle preview");
+        c1.visible=true;
+        var two=new NRewardsScreen();Top(two,true);
+        for(int j=0;j<2;j++)two.children.Add(new NRewardButton{Reward=new MegaCrit.Sts2.Core.Rewards.CardReward{Player=me}});
+        Must(Send(Get("take",2))=="submitted","second group");
+        Top(drafts,true);
+        Must(Menu().GetProperty("choices").EnumerateArray().Any(c=>c.GetProperty("text").GetString().Contains("返回奖励列表")),"alternative returns");
+        Top(two,true);
+        Must(Menu().GetProperty("choices")[1].GetProperty("text").GetString().Contains("已查看"),"viewed group");
         var grid=new NDeckUpgradeSelectScreen();Top(grid,true);
         var ok=new NConfirmButton();grid.children.AddRange(new Node[]{c1,ok});
         Stale("confirm",()=>c1.IsShowingUpgradedCard=true);

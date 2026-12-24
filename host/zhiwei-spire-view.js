@@ -126,6 +126,8 @@ function project(frame,player=false) {
   section.set('party',party.join('\n'));
   if (fight!==null) {
     check(['Monster','Boss','Elite'].includes(frame.screen));
+    state.orbs=require('./decisions').orbText(fight.orbs);
+    if(state.orbs)section.set('orbs',state.orbs);
     if(fight.osty)section.set('osty',actor('召唤物','奥斯提',fight.osty));
     state.round=n(fight.round,0);
     state.phase=label(sides,fight.side)+' · '+label(phases,fight.phase);
@@ -195,7 +197,7 @@ function project(frame,player=false) {
   // A new round is a delta, a new combat or seat isn't.
   const key=[run,act,floor,frame.screen,fight?.battle??'-',frame.party.length].join('/');
   for(const t of glossary.values())if(activePowers.has(t.name)&&/\d/u.test(t.body))t.contextual=true;
-  return {run,key,head:head.join('｜'),section,glossary,details,state,codes,labels,
+  return {run,seat:frame.seat,floor,key,head:head.join('｜'),section,glossary,details,state,codes,labels,
     act,mapOpen:player&&frame.screen==='Map',atlas:player&&frame.screen==='Map'?frame.menu?.atlas:null};
 }
 

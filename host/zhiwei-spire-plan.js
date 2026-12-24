@@ -7,7 +7,7 @@ const {isDeepStrictEqual:eq}=require('node:util');
 const frame={type:'string',pattern:'^[0-9a-f]{8}$'};
 const uint=max=>({type:'integer',minimum:1,maximum:max});
 const definitions=[
-  {name:'spire_sequence',description:'同一回合已决定的 1–8 张可一次报完。按原手牌号 card 顺序填，不重复；单敌填 enemy，指定玩家填 player。逐张核对，不选牌、不替换；核对星费、已知回星和计数遗物，普通推进可继续，新牌、费用改变、目标失效即停；队友动作和伤害数字变化不打断。全串正常后，endTurn:true 才结束；再加 wait:true 就等下次决定（可等候时放在本批最后，想说的话写在调用前）。有新局面码直接接着选，勿照旧重发。',
+  {name:'spire_sequence',description:'同一回合已决定的 1–8 张可一次报完。按原手牌号 card 顺序填，不重复；单敌填 enemy，指定玩家填 player。逐张核对，不选牌、不替换；核对星费、已知回星和计数遗物，普通推进可继续，测试台仅在能核对原牌时跨抽牌续串，抽牌后不代结束；费用改变、目标失效即停；队友动作和伤害数字变化不打断。全串正常后，endTurn:true 才结束；再加 wait:true 就等下次决定（可等候时放在本批最后，想说的话写在调用前）。有新局面码直接接着选，勿照旧重发。',
     input_schema:{type:'object',properties:{frame,cards:{type:'array',minItems:1,maxItems:8,items:{type:'object',properties:{card:uint(32),enemy:uint(999999),player:uint(4)},required:['card'],additionalProperties:false}},endTurn:{type:'boolean'},wait:{type:'boolean'}},required:['frame','cards'],additionalProperties:false}},
   {name:'spire_wait',description:'本机已结束或等敌方时，你可自己登记，放本批最后。白天默认可等；暂停和自定禁醒不等，23:30–07:30 仅本机玩家明确允许本局跨夜才等。等待本局下一次需要你决定的局面，最多三分钟；本机回合尚未结束不会替你结束。等候期间不请求模型；你可先说话，也可只调本工具。不重复操作，局面不明不要用等候代替核对。',input_schema:{type:'object',properties:{},additionalProperties:false}}
 ];
@@ -179,18 +179,22 @@ function intentKey(b){
     g.energy,g.stars,g.hand.map(c=>[c.instance,c.name,c.cost,c.star,c.type,c.target,c.playable]),
     b.menu?.choices.map(c=>c.kind)]);
 }
-function changed(a,b,step){
+function changed(a,b,step,allowDraw=false){
   const f=a.fight,g=b.fight;
   if(!sameSeat(a,b)||a.screen!==b.screen||a.floor!==b.floor||a.act!==b.act||!g||f.battle!==g.battle||g.round!==f.round)return '已换战斗、回合或页面';
   if(!available(g))return '进入等待或选择阶段';
   if(!g.enemies.length)return '当前无可见敌人，仍在本机出牌阶段';
   if(step.instance==null)return '无法核对该牌实例，不继续或自动结束';
   const old=f.hand.find(c=>c.instance===step.instance), rest=f.hand.filter(c=>c!==old);
-  if(g.hand.some(c=>!rest.some(r=>r.instance===c.instance)))return '有新牌或不明牌出现';
+  const added=g.hand.filter(c=>!rest.some(r=>r.instance===c.instance));
+  if(added.length&&!(allowDraw&&f.actionScope&&g.actionScope&&added.every(c=>c.instance&&c.instance!==step.instance)))
+    return '有新牌或不明牌出现';
   if(f.actionScope===true){
-    if(!g.actionScope || !old || g.hand.length!==rest.length || g.hand.some(c=>!c.instance))
+    if(!g.actionScope || !old || g.hand.length!==rest.length+added.length || g.hand.some(c=>!c.instance))
       return '手牌实例或操作范围变化';
+    if(rest.some(c=>!c.instance||!g.hand.some(r=>r.instance===c.instance)))return '原手牌实例已消失';
     for(const c of g.hand){
+      if(added.includes(c))continue;
       const prev=rest.find(r=>r.instance===c.instance);
       if(!prev||['name','type','target','cost','star'].some(k=>prev[k]!==c[k]))return '手牌身份、目标类型或费用变化';
     }
@@ -255,12 +259,18 @@ function discardSeen(before,now,label){
     p.name&&label?.replace(/^丢弃药水[1-9]\d* /u,'')===p.name&&
     eq(before.potions.filter((_,j)=>j!==i).map(x=>x.name),names));
 }
-async function settle(ctx,before,step,kind,label) {
+async function settle(ctx,before,step,kind,label,index) {
+  const result=await track(ctx,before,step,kind,label,index);
+  ctx.receipt?.(result.stable?'已结算':'结果未知');
+  return result;
+}
+async function track(ctx,before,step,kind,label,index) {
   let prev=null,latest=null,gap=false;
   // Some menus expose the first button well before skip/locked rows. Wait
   // locally for those screens, not on each ordinary card play.
   const slowMenu=['chest','map','event','use'].includes(kind);
-  for(let i=0;i<18;i++){
+  const limit=ctx.manual?55:18,until=Date.now()+12000;
+  for(let i=0;i<limit&&Date.now()<until;i++){
     await ctx.delay(i<3?90:170);
     if(!ctx.active())return {};
     let b;
@@ -272,7 +282,7 @@ async function settle(ctx,before,step,kind,label) {
       if(gap)return {problem:'连续读数超时'};
       gap=true;prev=null;latest=null;continue;
     }
-    if(b?.status==='transition'){prev=null;continue;}
+    if(b?.status==='transition'){prev=null;latest=null;if(step)gap=true;continue;}
     inspect(b);
     if(!sameSeat(before,b)||!ctx.active())return {};
     latest=b;
@@ -300,8 +310,10 @@ async function settle(ctx,before,step,kind,label) {
     }
     if(!g&&b.menu?.choices.length&&b.menu.choices.every(r=>['discard','use'].includes(r.kind))){prev=null;continue;}
     if(kind==='shop'&&!b.menu?.info.some(row=>row.startsWith('商店；'))){prev=null;continue;}
-    const key=step&&sameBattle&&g.actionScope&&available(g)?intentKey(b):snapshot(b);
-    if(!step&&key===snapshot(before)){prev=null;continue;}
+    if(kind&&kind!=='end'&&kind!=='gold'&&kind!=='openCards'&&kind!=='discard'&&
+       !require('./decisions').effect(before,b,kind,index)){prev=null;continue;}
+    const key=step&&sameBattle&&g.actionScope&&available(g)?intentKey(b):kind?require('./decisions').withoutPaint(b):snapshot(b);
+    if(!step&&key===(kind?require('./decisions').withoutPaint(before):snapshot(before))){prev=null;continue;}
     if(prev===key&&(!slowMenu||i>=5||b.fight&&kind==='map'))
       return gap?{board:b,problem:'读数超时后重新核见同席局面，请重新决定'}:{board:b,stable:true};
     prev=key;
@@ -332,6 +344,7 @@ async function sequence(ctx,b,a) {
     step.expectedEnergy=energy;step.expectedStars=stars;
     energy-=c.cost==='X'?energy:Number(c.cost);stars-=c.star==='X'?stars:Number(c.star??0);
   }
+  let extraDraw=false;
   const facts=[];
   const report=(note,board,wait=false)=>({text:[...facts,note].filter(Boolean).join('；')+'。',board,wait});
   const stop=(r,where)=>{
@@ -357,7 +370,10 @@ async function sequence(ctx,b,a) {
       issue=label+'结算未确认，后续未执行，不重试';
       const next=await settle(ctx,b,step);
       if(!next.stable)return report(issue+(next.problem?'；'+next.problem:''),next.problem?next.board:undefined);
-      const reason=changed(b,next.board,step);
+      const reason=changed(b,next.board,step,ctx.manual===true);
+      if(!reason&&next.board.fight.hand.length>b.fight.hand.length-1){
+        extraDraw=true;facts.push('另有新牌；只续原计划');
+      }
       if(reason){
         const remains=plan.length-i-1;
         return report(label+'后已停：'+reason+(remains?'；余下 '+remains+' 张未提交':'')+
@@ -366,6 +382,7 @@ async function sequence(ctx,b,a) {
       b=next.board;
     }
     if(!a.endTurn)return report('未代为结束回合',b);
+    if(extraDraw)return report('有新牌，未提交结束回合，请重新决定',b);
     const ends=b.menu?.choices.map((r,i)=>r.kind==='end'?i+1:0).filter(Boolean)||[];
     const token=b.menu?.ticket;
     if(!ctx.active())return report('已停止，未结束回合');
@@ -403,7 +420,7 @@ async function menu(ctx,b,a,codes){
     if(result?.v!==1||result.status!=='submitted')return refused(result,a.choice);
     const msg='已提交 '+a.choice+'；';
     note=msg+'结算未确认，不重试。';
-    const next=await settle(ctx,b,null,kind,b.menu.choices[index].text);
+    const next=await settle(ctx,b,null,kind,b.menu.choices[index].text,index);
     if(next.problem)return {text:note+next.problem+'。',board:next.board};
     if(kind==='rest'&&/^愈合 [1-4]号位$/.test(b.menu.choices[index].text)){
       const seat=Number(/^愈合 ([1-4])号位$/.exec(b.menu.choices[index].text)?.[1]);
@@ -453,7 +470,9 @@ async function rewards(ctx,b,a){
     // Full comparison, including seat, visible items, other rows in order
     // and their tips. Only one exact removal and one exact credit are allowed.
     const expected={...b,gold:b.gold+gold,menu:{...b.menu,ticket:fresh,choices:remaining}};
-    if(!nonce(fresh)||token===fresh||!eq(expected,now))
+    const normalized={...now,party:now.party.map((p,k)=>p.seat!==b.seat&&p.stats.hp>0&&b.party[k].stats.hp>0?
+      {...p,stats:{...p.stats,hp:b.party[k].stats.hp}}:p)};
+    if(!nonce(fresh)||token===fresh||!eq(expected,normalized))
       return {text:'已提交金币；局面变化与预期不符，未开选牌。',board:now};
     const at=j-(i<j?1:0);
     const credit='金币 '+b.gold+'→'+now.gold+'；';

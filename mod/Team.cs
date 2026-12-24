@@ -17,14 +17,27 @@ public struct TeamLine : INetMessage {
     public NetTransferMode Mode=>NetTransferMode.Reliable;
     public LogLevel LogLevel=>LogLevel.VeryDebug;
     public bool Ai;
+    public string? Name;
     public string Text;
     public void Serialize(PacketWriter w){
-        if(!Talk.Valid(Text))throw new ArgumentException();
+        if(!Talk.Valid(Text)||!Talk.Nick(Name))throw new ArgumentException();
         var bytes=Talk.Utf.GetBytes(Text);
-        w.WriteBool(Ai); w.WriteByte((byte)bytes.Length,8); w.WriteBytes(bytes,bytes.Length);
+        var nick=Talk.Utf.GetBytes(Name??"");
+        w.WriteBool(Ai); w.WriteByte((byte)nick.Length,8);
+        if(nick.Length!=0)w.WriteBytes(nick,nick.Length);
+        w.WriteByte((byte)bytes.Length,8); w.WriteBytes(bytes,bytes.Length);
     }
     public void Deserialize(PacketReader r){
-        Ai=r.ReadBool();int n=r.ReadByte(8);
+        Ai=r.ReadBool();
+        Name=null;Text="";
+        int count=r.ReadByte(8);
+        if(count>48)return;
+        if(count>0){
+            var nick=new byte[count];r.ReadBytes(nick,count);
+            try{Name=Talk.Utf.GetString(nick);}catch(System.Text.DecoderFallbackException){return;}
+            if(!Talk.Nick(Name))return;
+        }
+        int n=r.ReadByte(8);
         Text="";
         if(n>Talk.MaxBytes||n==0)return;
         var bytes=new byte[n];r.ReadBytes(bytes,n);
@@ -42,6 +55,27 @@ internal static class Team {
     static Label? bubble;
     static LineEdit? editor;
     static HBoxContainer? form;
+    static Button? toggle;
+    static RichTextLabel? history;
+    static Control? panel;
+    static int painted,seen;
+    static bool dragging;
+    static bool loaded;
+    static Vector2 offset;
+    static readonly string Location=System.IO.Path.Combine(System.Environment.GetFolderPath(
+        System.Environment.SpecialFolder.LocalApplicationData),"ZhiweiSpire","chat-position.txt");
+    static Vector2 anchor=new(18,98);
+    static void Position(bool save=false){
+        if(panel==null)return;
+        var area=panel.GetViewportRect().Size;
+        if(dragging)anchor=panel.GetGlobalMousePosition()-offset;
+        panel.Position=new Vector2(Math.Clamp(anchor.X,0,Math.Max(0,area.X-(form?.Visible==true?630:176))),
+            Math.Clamp(anchor.Y,0,Math.Max(0,area.Y-(form?.Visible==true?345:80))));
+        if(save)try{
+            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(Location)!);
+            System.IO.File.WriteAllText(Location,((int)panel.Position.X)+","+((int)panel.Position.Y));
+        }catch{ /* Position is optional; no conversation data on disk. */ }
+    }
     static bool paused;
     static long redraw;
     static string Room=>run==null?"":Snapshot.Tag(run);
@@ -49,7 +83,7 @@ internal static class Team {
         var old=net;net=null;run=null;box=new();seat=0;paused=false;
         try{old?.UnregisterMessageHandler<TeamLine>(OnLine);}catch{}
         if(GodotObject.IsInstanceValid(layer))layer!.QueueFree();
-        layer=null;editor=null;bubble=null;form=null;
+        layer=null;editor=null;bubble=null;form=null;toggle=null;history=null;panel=null;dragging=false;painted=seen=0;
     }
     static bool Live(){
         var manager=RunManager.Instance;
@@ -63,57 +97,94 @@ internal static class Team {
         try{
             if(!Live()||sender==net!.NetId||paused)return;
             int from=Array.IndexOf(roster,sender)+1;
-            if(box.Append(from,msg.Ai,msg.Text,System.Environment.TickCount64))redraw=0;
+            if(box.Append(from,msg.Ai,msg.Text,System.Environment.TickCount64,msg.Name))redraw=0;
         }catch{}
     }
     public static object Read(){
         if(!Live()||paused)return FramePipe.Stop("outside");
         return new {v=1,status="ok",run=Room,seat,size=roster.Length,lines=box.Rows.ToArray()};
     }
-    static string Send(string text,bool ai){
-        if(!Live()||paused||!Talk.Valid(text))return "blocked";
+    static string Send(string text,bool ai,string? name=null){
+        if(!Live()||paused||!Talk.Nick(name)||!Talk.Valid(text))return "blocked";
         if(!box.Ready(seat,System.Environment.TickCount64))return "slow";
         try{
-            net!.SendMessage(new TeamLine{Text=text,Ai=ai});
-            box.Append(seat,ai,text,System.Environment.TickCount64);redraw=0;return "submitted";
+            net!.SendMessage(new TeamLine{Text=text,Ai=ai,Name=name});
+            box.Append(seat,ai,text,System.Environment.TickCount64,name);redraw=0;return "submitted";
         }catch{return "unknown";}
     }
     public static string Speak(ProposalPipe.Request r){
         if(!Snapshot.PlayerOn||!r.Direct||!Live()||r.Token!=Room||r.Player!=seat||r.Card!=roster.Length||r.Say==null)return "stale";
         if(!r.TryCommit())return "expired";
-        return Send(r.Say,true);
+        return Send(r.Say,true,r.Nick);
     }
+    static string Show(Talk.Line x)=>$"P{x.Seat}{(x.Name.Length>0?" · "+x.Name:"")}{(x.Ai?" [AI]":"")}　{x.Text}";
     static void Draw(){
         long now=System.Environment.TickCount64;
-        if(bubble==null||now<redraw)return;
+        Position();
+        if(bubble==null||history==null||toggle==null||form==null||now<redraw)return;
         redraw=now+300;
-        var text=string.Join("\n",box.Rows.Where(x=>now-x.At<14000).TakeLast(3)
-          .Select(x=>$"{x.Seat}P{(x.Ai?" · AI":"")}　{x.Text}"));
-        bubble.Text=text; bubble.Visible=text.Length>0&&!paused;
+        int last=box.Rows.LastOrDefault()?.Id??0;
+        if(form.Visible){
+            if(last!=painted){
+                history.Text=string.Join("\n",box.Rows.Select(Show));
+                painted=last;
+            }
+            seen=last;
+        }
+        int unread=box.Rows.Count(x=>x.Id>seen&&x.Seat!=seat);
+        toggle.Text=form.Visible?"收起":unread>0?$"队聊 ({unread})":"队聊";
+        bubble.Text=string.Join("\n",box.Rows.Where(x=>now-x.At<14000).TakeLast(3).Select(Show));
+        bubble.Visible=bubble.Text.Length>0&&!paused&&!form.Visible;
+        history.Visible=form.Visible;
     }
     static void Mount(SceneTree tree){
         layer=new CanvasLayer{Layer=95};tree.Root.AddChild(layer);
-        var bar=new HBoxContainer{Position=new Vector2(18,98)};
-        layer.AddChild(bar);
-        var button=new Button{Text="队聊",FocusMode=Control.FocusModeEnum.None};bar.AddChild(button);
-        form=new HBoxContainer{Visible=false};bar.AddChild(form);
-        editor=new LineEdit{PlaceholderText="发给本局队友和 AI · 最多80字",MaxLength=80,CustomMinimumSize=new Vector2(380,40)};
+        var own=layer;
+        try{
+            if(!loaded&&System.IO.File.Exists(Location)&&new System.IO.FileInfo(Location).Length<=32 &&
+                System.IO.File.ReadAllText(Location).Split(',') is [var left,var top] &&
+                int.TryParse(left,out int x)&&int.TryParse(top,out int y))anchor=new Vector2(x,y);
+        }catch{}
+        loaded=true;
+        panel=new Control{Position=anchor,MouseFilter=Control.MouseFilterEnum.Ignore};
+        layer.AddChild(panel);
+        var bar=new HBoxContainer();panel.AddChild(bar);
+        var grab=new Button{Text="拖动",FocusMode=Control.FocusModeEnum.None};
+        bar.AddChild(grab);
+        grab.ButtonDown+=()=>{if(layer!=own||panel==null)return;offset=panel.GetGlobalMousePosition()-panel.Position;dragging=true;};
+        grab.ButtonUp+=()=>{if(layer!=own||!dragging)return;Position(true);dragging=false;};
+        toggle=new Button{Text="队聊",FocusMode=Control.FocusModeEnum.None};bar.AddChild(toggle);
+        var paper=new Panel{Position=new Vector2(0,48),Size=new Vector2(626,282),Visible=false};
+        panel.AddChild(paper);
+        history=new RichTextLabel{Position=new Vector2(10,6),Size=new Vector2(606,216),
+            BbcodeEnabled=false,ScrollActive=true,ScrollFollowing=true,FocusMode=Control.FocusModeEnum.None};
+        paper.AddChild(history);
+        form=new HBoxContainer{Visible=false,Position=new Vector2(8,228)};paper.AddChild(form);
+        var nick=new LineEdit{PlaceholderText="昵称",MaxLength=16,CustomMinimumSize=new Vector2(105,40)};
+        form.AddChild(nick);
+        editor=new LineEdit{PlaceholderText="本局队友和 AI 可见",MaxLength=80,CustomMinimumSize=new Vector2(310,40)};
         form.AddChild(editor);
-        var send=new Button{Text="发送"};form.AddChild(send);
-        var mute=new Button{Text="静音",ToggleMode=true};form.AddChild(mute);
-        bubble=new Label{Position=new Vector2(18,150),Size=new Vector2(500,1),AutowrapMode=TextServer.AutowrapMode.WordSmart,
+        var send=new Button{Text="发送",FocusMode=Control.FocusModeEnum.None};form.AddChild(send);
+        var mute=new Button{Text="静音",ToggleMode=true,FocusMode=Control.FocusModeEnum.None};form.AddChild(mute);
+        bubble=new Label{Position=new Vector2(0,48),Size=new Vector2(500,1),AutowrapMode=TextServer.AutowrapMode.WordSmart,
             MouseFilter=Control.MouseFilterEnum.Ignore};
         bubble.AddThemeFontSizeOverride("font_size",21);
         bubble.AddThemeColorOverride("font_outline_color",Colors.Black);bubble.AddThemeConstantOverride("outline_size",6);
-        layer.AddChild(bubble);
-        var own=layer;
-        button.Pressed+=()=>{if(layer!=own)return;form.Visible=!form.Visible;if(form.Visible)editor.GrabFocus();else editor.ReleaseFocus();};
+        panel.AddChild(bubble);
+        void Toggle(){
+            if(layer!=own||form==null||editor==null)return;
+            paper.Visible=form.Visible=!form.Visible;
+            if(!form.Visible){editor.ReleaseFocus();nick.ReleaseFocus();}
+            redraw=0;Draw();
+        }
+        toggle.Pressed+=Toggle;
         mute.Toggled+=on=>{if(layer!=own)return;paused=on;send.Disabled=on;editor.Editable=!on;redraw=0;};
         void Post(string value){
-            if(layer!=own||editor==null||form==null)return;
-            var result=Send(value.Trim(),false);
-            if(result=="submitted"||result=="unknown"){send.Text="发送";editor.Clear();editor.ReleaseFocus();form.Visible=false;}
-            else send.Text=result=="slow"?"稍后再发":"检查文字";
+            if(layer!=own||editor==null||form==null||!form.Visible)return;
+            var result=Send(value.Trim(),false,nick.Text.Trim());
+            if(result=="submitted"||result=="unknown"){
+                send.Text=result=="unknown"?"未确认":"发送";editor.Clear();editor.ReleaseFocus();redraw=0;
+            }else send.Text=result=="slow"?"稍后":"检查文字";
         }
         editor.TextSubmitted+=Post;send.Pressed+=()=>Post(editor.Text);
     }
@@ -121,6 +192,7 @@ internal static class Team {
     public static void Tick(){
         try{
             var now=System.Environment.TickCount64;
+            if(dragging)Position();
             if(now<next)return;
             next=now+160;
             var mgr=RunManager.Instance;var state=mgr.DebugOnlyGetState();var svc=mgr.NetService;
