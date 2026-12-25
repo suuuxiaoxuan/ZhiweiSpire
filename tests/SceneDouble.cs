@@ -95,6 +95,7 @@ namespace MegaCrit.Sts2.Core.HoverTips {
     public class HoverTipFactory {public static IHoverTip FromKeyword(CardKeyword k)=>throw new Exception();}
 }
 namespace MegaCrit.Sts2.Core.Entities.Cards {
+    public enum CardTag {Shoot}
     public enum CardKeyword {None}
     public enum PileType {Hand,None}
     public class CardModel {
@@ -120,6 +121,7 @@ namespace MegaCrit.Sts2.Core.Entities.Cards {
         public string GetDescriptionForPile(PileType p)=>"施加易伤";
         public List<IHoverTip> HoverTips=new();
         public List<CardKeyword> Keywords=new();
+        public List<CardTag> Tags=new();
         public CardModel Model=>this;
     }
 }
@@ -128,6 +130,9 @@ namespace MegaCrit.Sts2.Core.Models {
     public class OrbQueue {public int Capacity; public List<OrbModel> Orbs=new();}
     public class OrbModel {public Text Title=new(){value="雷"}; public decimal PassiveVal=3,EvokeVal=8;public Player Owner;}
     public class PowerModel {
+        public Creature Applier;
+        public MegaCrit.Sts2.Core.Entities.Powers.PowerType Type;
+        public Creature Owner;
         public string Id=>"SYNTHETIC"; public bool IsVisible=true;
         public Text Title=new(){value="易伤"},SmartDescription=new(){value="本次 2"},DynamicDescription=new();
         public int DisplayAmount=2;public bool ShowCounter;
@@ -146,6 +151,8 @@ namespace MegaCrit.Sts2.Core.MonsterMoves.Intents {
 namespace MegaCrit.Sts2.Core.Entities.Creatures {
     public enum HpDisplay{Normal,InfiniteWithNumbers,InfiniteWithoutNumbers}
     public class Creature {
+        public event Action<int,int> CurrentHpChanged;
+        public void SetHp(int hp){var old=CurrentHp;CurrentHp=hp;CurrentHpChanged?.Invoke(old,hp);}
         public bool IsHittable=true,IsAlive=true,ShouldAlwaysShowStarCounter;
         public HpDisplay HpDisplay;
         public int CurrentHp=31,MaxHp=40,Block;
@@ -172,6 +179,28 @@ namespace MegaCrit.Sts2.Core.Entities.Players {
         public List<CardModel> Cards=new();
     }
 }
+namespace MegaCrit.Sts2.Core.Entities.Powers {public enum PowerType{Buff,Debuff}}
+namespace MegaCrit.Sts2.Core.Models.Powers {public class KnockdownPower:PowerModel{public int Amount;}}
+namespace MegaCrit.Sts2.Core.ValueProps {public class ValueProp {public bool attack;public bool IsPoweredAttack()=>attack;}}
+namespace MegaCrit.Sts2.Core.Combat.History {
+    public class CombatHistoryEntry{}
+    public class CombatHistory {
+        public event Action Changed;
+        public List<CombatHistoryEntry> Entries=new();
+        public void Add(CombatHistoryEntry entry){Entries.Add(entry);Changed?.Invoke();}
+    }
+}
+namespace MegaCrit.Sts2.Core.Combat.History.Entries {
+    public class CardPlay { public bool IsAutoPlay,IsLastInSeries=true;public CardModel Card;public Player Player;public Creature Target; }
+    public class CardPlayFinishedEntry:CombatHistoryEntry {public CardPlay CardPlay;}
+    public class DamageReceivedEntry:CombatHistoryEntry {
+        public MegaCrit.Sts2.Core.ValueProps.ValueProp Props=new();
+        public Creature Dealer,Receiver;
+        public DamageReceivedEntry Result=>this;public int BlockedDamage,UnblockedDamage,OverkillDamage;
+    }
+    public class BlockGainedEntry:CombatHistoryEntry {public int Amount;public CardPlay CardPlay;public Creature Receiver;}
+    public class PowerReceivedEntry:CombatHistoryEntry {public decimal Amount;public PowerModel Power;public Creature Applier;}
+}
 namespace MegaCrit.Sts2.Core.Combat {
     public enum CombatSide{Player,Enemy}
     public enum PlayerTurnPhase{Play}
@@ -183,6 +212,9 @@ namespace MegaCrit.Sts2.Core.Combat {
         public List<Creature> HittableEnemies=>Enemies;
     }
     public class CombatManager {
+        public History.CombatHistory History=new();
+        public event Action<MegaCrit.Sts2.Core.Rooms.CombatRoom> CombatEnded;
+        public void End(MegaCrit.Sts2.Core.Rooms.CombatRoom room){IsInProgress=false;CombatEnded?.Invoke(room);}
         public static CombatManager Instance=new();
         public CombatState battle;
         public bool IsInProgress=true,IsStarting,IsOverOrEnding,EndingPlayerTurnPhaseOne,EndingPlayerTurnPhaseTwo,IsEnemyTurnStarted,IsPaused,PlayerActionsDisabled;
@@ -193,6 +225,7 @@ namespace MegaCrit.Sts2.Core.Combat {
     }
 }
 namespace MegaCrit.Sts2.Core.Rooms {public class CombatRoom{public CombatState CombatState;public string RoomType="Monster";}}
+namespace MegaCrit.Sts2.Core.GameActions {public class PlayCardAction{public Player Player;}}
 namespace MegaCrit.Sts2.Core.Runs {
     public class RunState{public List<Player> Players=new();public int CurrentActIndex,TotalFloor=3;public CombatRoom CurrentRoom;public bool IsGameOver;public (int row,int col)? CurrentMapCoord;}
     public partial class RunManager {

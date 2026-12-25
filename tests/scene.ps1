@@ -1,5 +1,5 @@
 $ErrorActionPreference='Stop'
-$inputs=@('Reader','FramePipe','ProposalPipe','Roster','Play','Player','PlayerUI','Talk','Team')|ForEach-Object { Join-Path $PSScriptRoot "../mod/$_.cs" }
+$inputs=@('Reader','FramePipe','Roster','BattleFacts','ProposalPipe','Play','Player','PlayerUI','Talk','Team')|ForEach-Object { Join-Path $PSScriptRoot "../mod/$_.cs" }
 Add-Type -Path ($inputs+@((Join-Path $PSScriptRoot 'SceneDouble.cs'),(Join-Path $PSScriptRoot 'PlayDouble.cs'),(Join-Path $PSScriptRoot 'PlayerDouble.cs'),(Join-Path $PSScriptRoot 'TransportDouble.cs')))
 [ZhiweiSpire.TeamCases]::Check()
 [ZhiweiSpire.Scenes]::Check()

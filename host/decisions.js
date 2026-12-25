@@ -1,4 +1,5 @@
 'use strict';
+const {sphereState,sphereNumber}=require('./zhiwei-spire-view');
 // All keys here describe a visible decision, never a capability to send a command.
 const choices=b=>b?.menu?.choices||[];
 const withoutPaint=b=>JSON.stringify([b.run,b.seat,b.act,b.floor,b.screen,b.fight?.battle,
@@ -32,6 +33,18 @@ const destinations=b=>JSON.stringify(choices(b).filter(c=>!['use','discard'].inc
 // A stable unrelated read (including HP, a teammate's vote or a new ticket)
 // does not confirm our click. The verdict refers to the UI, not item ownership.
 function effect(a,b,kind,index){
+  const puzzle=kind==='event' && sphereState(a);
+  if(puzzle?.left){
+    const next=sphereState(b),text=choices(a)[index]?.text;
+    if(!next || !text)return false;
+    if(sphereNumber(text)){
+      if(next.left!==puzzle.left-1)return false;
+      if(!next.left)return choices(b).some(c=>c.kind==='proceed');
+      return next.mode===puzzle.mode && choices(b).some(c=>sphereNumber(c.text)) &&
+        !choices(b).some(c=>c.text===text);
+    }
+    return next.left===puzzle.left && next.mode!==puzzle.mode && text==='切换占卜：'+next.mode;
+  }
   if(page(a)!==page(b))return true;
   if(kind==='map'||kind==='relic')return !!localVote(b)&&localVote(a)!==localVote(b)||
     kind==='relic'&&JSON.stringify(a.relics.map(x=>x.name))!==JSON.stringify(b.relics.map(x=>x.name));
@@ -88,19 +101,47 @@ function compact(board,events){
   else if(prior?.orbs)out.push('球：当前无读数');
   const known=new Set(),details=[];
   const key=c=>JSON.stringify([c.name,c.type,c.target,c.detail]);
-  for(const e of events)if(e.base?.run===board.run)for(const c of e.base.state.hand?.cards||[])known.add(key(c));
+  const template=c=>JSON.stringify([c.name,c.type,c.target,c.detail.replace(/\d+(?:\.\d+)?/gu,'#')]);
+  const seenNumbers=new Set();
+  for(const e of events)if(e.base?.run===board.run)for(const c of e.base.state.hand?.cards||[]){
+    known.add(key(c));if(board.mini)seenNumbers.add(template(c));
+  }
   out.push('手'+(b.hand.partial?'〔不全〕':'')+'：'+(b.hand.cards.map(c=>{
-    if(!known.has(key(c))){details.push(c.line);known.add(key(c));}
-    return c.slot+c.name+'('+c.energy+(c.star?'费/'+c.star+'星':'')+')'+(c.playable?'':c.playable===false?'×':'?');
+    // Only elide prose that was delivered in this run. Preserve all
+    // numbers, in text order; a changed condition still gets a full line.
+    const numeric=board.mini&&seenNumbers.has(template(c))?c.detail.match(/[+-]?\d+(?:\.\d+)?%?/gu):null;
+    if(!known.has(key(c))&&!numeric){details.push(c.line);known.add(key(c));}
+    return c.slot+c.name+'('+c.energy+(c.star?'费/'+c.star+'星':'')+')'+(c.playable?'':c.playable===false?'×':'?')+
+      (c.shot||'')+(numeric?'['+numeric.join('/')+']':'');
   }).join(' ')||'空'),...details);
-  out.push('药：'+(b.items.potions.map(x=>x.text).join(' ')||'无')+'｜金'+b.items.gold);
+  if(!board.mini||!prior||prior.items.gold!==b.items.gold||JSON.stringify(prior.items.potions)!==JSON.stringify(b.items.potions))
+    out.push('药：'+(b.items.potions.map(x=>x.text).join(' ')||'无')+'｜金'+b.items.gold);
   if(b.menu)out.push(...potionMenu(b.menu.split('\n').slice(1)));
   if(!prior||prior.items.relics.length!==b.items.relics.length)out.push('遗物：'+(b.items.relics.map(x=>x.text).join(' ')||'无'));
   else {
     const delta=b.items.relics.filter((x,i)=>x.text!==prior.items.relics[i].text);
     if(delta.length)out.push('遗物变化：'+delta.map(x=>x.text).join(' '));
   }
-  return {heading:'A'+board.act+' F'+board.floor+' T'+b.round+'｜P'+board.seat+' '+b.phase+' E'+r.energy+'/'+r.capacity+
+  return {heading:(board.mini?'极简〔数值按牌面顺序〕 ':'')+'A'+board.act+' F'+board.floor+' T'+b.round+'｜P'+board.seat+' '+b.phase+' E'+r.energy+'/'+r.capacity+
     (r.stars==null?'':' 星'+r.stars)+' 抽'+r.draw+' 弃'+r.discard+' 耗'+r.exhaust,lines:out};
 }
-module.exports={decision,orbText,compact,potionMenu,withoutPaint,localVote,effect};
+function recap(frame){
+  const r=frame?.recap;
+  if(!r||frame.fight||typeof r.battle!=='string'||!/^[a-f0-9]{32}$/u.test(r.battle)||
+     typeof r.partial!=='boolean'||!Array.isArray(r.rows)||r.rows.length!==frame.party?.length)return;
+  const fields=['damage','blockGiven','absorbed','hpUp','buffs','debuffs','knockdowns'];
+  const lines=['〔战后复盘·'+(r.partial?'部分记录':'本机观察')+'〕席位｜对敌扣血｜牌授格挡｜挡伤｜回血↑｜增益/减益次｜其中击倒'];
+  for(const [i,p] of r.rows.entries()){
+    if(p?.seat!==i+1||!fields.every(k=>Number.isSafeInteger(p[k])&&p[k]>=0)||p.knockdowns>p.debuffs)return;
+    lines.push('P'+p.seat+'｜'+[p.damage,p.blockGiven,p.absorbed,p.hpUp,p.buffs+'/'+p.debuffs,p.knockdowns].join('｜'));
+  }
+  if(Array.isArray(r.links))for(const link of r.links.slice(0,24)){
+    const {from,to,factor,hits,hp}=link??{};
+    if(![from,to,factor,hits,hp].every(x=>Number.isSafeInteger(x)&&x>0)||
+       from===to||factor<2||from>r.rows.length||to>r.rows.length||hp>r.rows[to-1].damage)continue;
+    lines.push('P'+from+' 击倒×'+factor+' → P'+to+' 在效果下命中'+hits+'次，扣血'+hp+'（已计入输出）');
+  }
+  lines.push('扣血不计溢出；回血↑按受方生命回升。协助增伤无法单独核算，不作零。');
+  return {id:r.battle,text:lines.join('\n')};
+}
+module.exports={decision,orbText,compact,potionMenu,withoutPaint,localVote,effect,recap};

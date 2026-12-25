@@ -87,7 +87,9 @@ public static class Reader
             try{speech.Reply.TrySetResult(Team.Speak(speech));}catch{speech.Reply.TrySetResult("unknown");}
         }
         if(Snapshot.PlayerOn)Inbox.Frame(Team.Read);
-        Feed.Frame(Snapshot.Read);
+        // Coalesce only reads immediately after our own submission. The
+        // native completion event releases the read; no sleep on the game thread.
+        if(!Snapshot.WaitingForProof)Feed.Frame(Snapshot.Read);
         if (Snapshot.PlayerOn) Deck.Frame(Snapshot.ReadDeck);
         if (Snapshot.Mode != Snapshot.PlayMode.ReadOnly) Snapshot.Tick(Proposals);
     }
@@ -138,7 +140,8 @@ internal static partial class Snapshot
         };
     }
     private sealed record Card(string Name, string Cost, string? Star, string Type, string Target,
-                               string Body, bool? Playable, Tip[] Tips, int? Instance = null);
+                               string Body, bool? Playable, Tip[] Tips, int? Instance = null,
+                               int? ShotArrows = null);
 
     private static bool Shown(CanvasItem? node)
     {
@@ -276,23 +279,24 @@ internal static partial class Snapshot
         menu = null;
         var manager = RunManager.Instance;
         var run = manager.DebugOnlyGetState();
-        if (run == null) return FramePipe.Stop("outside");
+        if (run == null){DropFacts();return FramePipe.Stop("outside");}
         var net = manager.NetService;
         if (net == null || net.Type is not (NetGameType.Host or NetGameType.Client or NetGameType.Singleplayer)
             || (net.Type != NetGameType.Singleplayer && !net.IsConnected))
-            return FramePipe.Stop("disconnected");
+            {DropFacts();return FramePipe.Stop("disconnected");}
         // Loading can replace NRun. Lethal damage can also precede a revive
         // trigger. Neither interval is a playable frame, even for deck reads.
         if (net.IsGameLoading) return FramePipe.Stop("transition");
         if (run.IsGameOver && run.CurrentRoom is CombatRoom &&
             CombatManager.Instance is { IsInProgress:true, IsOverOrEnding:false })
             return FramePipe.Stop("transition");
-        if (run.IsGameOver || NRun.Instance == null) return FramePipe.Stop("outside");
+        if (run.IsGameOver || NRun.Instance == null){DropFacts();return FramePipe.Stop("outside");}
         // Rebind on every read, including a resumed run. Never default to seat 1.
         var me = LocalContext.GetMe(run);
         if (me == null || !LocalContext.IsMe(me) || run.Players.Count(p => LocalContext.IsMe(p)) != 1 ||
             !run.Players.Any(p => ReferenceEquals(p, me)) || (net.Type != NetGameType.Singleplayer && me.NetId != net.NetId))
-            return FramePipe.Stop("no_seat");
+            {DropFacts();return FramePipe.Stop("no_seat");}
+        if(observing is {} old && (!ReferenceEquals(old.Run,run)||!ReferenceEquals(old.Me,me)))DropFacts();
         int seat = run.Players.ToList().FindIndex(p => ReferenceEquals(p, me)) + 1;
         if (deckOnly)
             return new { v=1, status="ok", seat, deck=me.Deck.Cards.Select(c=>Describe(c,false,false)).ToArray() };
@@ -340,6 +344,11 @@ internal static partial class Snapshot
             var visible = VisibleEnemies(battle, board, roster);
             if (menu != null)
                 CombatOptions(menu, me, board, battle, visible, playing, selecting, partial, refs.ToArray());
+            // CanPlay is a legality check. Shoot can be playable with no
+            // ammunition. Only bind the local count when its HUD is visible.
+            if(menu?.Arrows is int arrows)
+                for(int i=0;i<cards.Count;++i)
+                    if(refs[i].Tags.Contains(CardTag.Shoot))cards[i]=cards[i] with {ShotArrows=arrows};
             var foes = visible.Select(e => new {
                 id = e.Id, name = e.Name, position = e.Position, targetable = e.Targetable,
                 stats = Stats(e.Entity, true, EnemyHpShown(e.Node)),
@@ -359,7 +368,8 @@ internal static partial class Snapshot
                    Shown(node) && ReferenceEquals(node.Entity,pet))
                     osty=Stats(pet,true,EnemyHpShown(node));
             }catch{ /* Pet not rendered yet. */ }
-            fight = new { osty, orbs=Orbs(me,board),
+            var settlement=menu!=null?Follow(cm,run,encounter,me,roster,visible):null;
+            fight = new { osty, orbs=Orbs(me,board), settlement,
                 actionScope = menu?.Scope != null, battle = roster.Id, ticket = view?.Token,
                 proposals = Mode == PlayMode.Confirm, direct = Mode == PlayMode.Direct,
                 round = battle.RoundNumber, side = battle.CurrentSide.ToString(),
@@ -382,7 +392,7 @@ internal static partial class Snapshot
             locale = LocManager.Instance.Language, act = run.CurrentActIndex + 1, floor = run.TotalFloor,
             screen, seat, gold = me.Gold, fight, offers, together=PlayerOn && Mode==PlayMode.Direct ? 1 : 0,
             deckSize=PlayerOn && Mode==PlayMode.Direct ? me.Deck.Cards.Count : (int?)null,
-            menu = menu?.Export(token),
+            menu = menu?.Export(token), recap=menu!=null&&fight==null?Recap(run,seat):null,
             party = run.Players.Select((p, index) => new {
                 seat = index + 1, name = Format(() => p.Character.Title.GetFormattedText()),
                 stats = Stats(p.Creature, fight != null, true)

@@ -36,16 +36,17 @@ function session(players,reader){
   const src=release();
   const {SpireReader}=require(path.join(src,'zhiwei-spire'));
 
-  const {inspect,sameSeat}=require(path.join(src,'zhiwei-spire-plan'));
+  const {inspect,sameSeat,intentKey,available}=require(path.join(src,'zhiwei-spire-plan'));
   const real=reader==null;
   reader??=new SpireReader(undefined,'player');
   // No scheduler, model requests, app history or notifications. Waiting is a
   // bounded foreground read on a previously verified local session.
-  const {decision,withoutPaint}=require('./host/decisions');
+  const {decision,withoutPaint,recap}=require('./host/decisions');
   const {lobby,notes}=require('./host/lobby');
   const {setTimeout:sleep}=require('node:timers/promises');
   reader.watch={epoch:1,canWait:()=>true};
-  const allowed=new Set(['spire_wait','spire_notes','spire_chat','spire_say','spire_state','spire_inspect','spire_play','spire_sequence','spire_action']);
+  const allowed=new Set(['spire_wait','spire_notes','spire_chat','spire_say','spire_state','spire_inspect','spire_play','spire_sequence','spire_action','spire_recap']);
+  let report,deliveredReport;
   const metrics=[];
   const stats={decisionsSent:0,calls:0,reads:0,cardRequests:0,buttonRequests:0,submitted:0,decisions:0,waits:0,repeatViews:0,
     notSubmitted:0,settled:0,unknown:0,waitReads:0,lastActionMs:0,outputBytes:0,inputBytes:0};
@@ -111,6 +112,8 @@ function session(players,reader){
         path.join(process.env.LOCALAPPDATA||require('node:os').homedir(),'ZhiweiSpire','runs'):reader.notesRoot);
       if(seatAct!=null&&b.act===seatAct+1)graceUntil=performance.now()+20000;
       gapFrom=undefined;inCombat=!!b.fight;lastBoard=b;
+      const summary=recap(b);
+      if(summary)report=summary;
       afterBoss=b.screen==='Boss'||(afterBoss&&seatAct===b.act&&['Overlay','Reward','Map','Unassigned'].includes(b.screen));
       seatAct=b.act;
       token=b.fight?.ticket||b.menu?.ticket;
@@ -148,6 +151,10 @@ function session(players,reader){
     else if(decision(lastBoard))stats.decisions++;
     lastView=view;
     const note=(force||lastBoard.screen==='Reward'||lastBoard.menu?.choices.some(x=>['select','buy','rest','map'].includes(x.kind)))&&notebook.show();
+    if(report&&report.id!==deliveredReport){
+      result+='\n'+report.text;
+      deliveredReport=report.id;
+    }
     return note?result+'\n'+note:result;
   }
   async function wait(ms){
@@ -164,7 +171,7 @@ function session(players,reader){
         const wasReady=chat.ready;
         const news=b.status==='ok'?await chat.collect():'';
         const why=decision(b);
-        const id=why&&withoutPaint(b);
+        const id=why&&(why==='出牌'&&b.fight?.actionScope&&available(b.fight)?intentKey(b):withoutPaint(b));
         const unavailable=news===null&&wasReady;
         if(failures>=3||news||unavailable||why==='需要人工核对'||(why&&key===id)){
           const state=await run('spire_state',{},b);
@@ -188,9 +195,15 @@ function session(players,reader){
     if(tool==='spire_chat')return chat.history(args);
     if(tool==='spire_say')return chat.speak(args);
     if(tool==='spire_notes')return notebook.update(args);
+    if(tool==='spire_recap')return Object.keys(args).length?'复盘不接参数。':report?.text??'本次连接尚无已核见的战后复盘。';
     if(busy)return waiting?'正在等候，可发队聊，动作不排队。':'上一项还未完成，不排队。';
     const action=['spire_action','spire_sequence','spire_play'].includes(tool);
     if('wait' in args&&!action)return '只在结束回合时合并 wait。';
+    if(tool==='spire_state' && 'mini' in args){
+      if(Object.keys(args).some(k=>!['mini','full','map'].includes(k)||typeof args[k]!=='boolean'))
+        return 'mini、full、map 只接受布尔值。';
+      reader.mini=args.mini;delete args.mini;
+    }
     if(!seat&&Object.keys(args).some(k=>!['full','map'].includes(k)||typeof args[k]!=='boolean'))
       return '首次读数只接 full、map 两项布尔参数。';
     if(real&&!unlock){
@@ -243,6 +256,7 @@ const help=[
   '{"tool":"spire_action","frame":"1234abcd","choice":"map1"}',
    'player 只指定目标。只投自己一票。动作串遇额外抽牌仅续可核原牌，不代结束。结果未知不重试。',
   '{"tool":"spire_wait","timeoutMs":90000} 本地等到决定或新队聊；结束回合可加 wait:true。',
+  '{"tool":"spire_state","mini":true} 极简战斗读数，false 还原，full:true 临时展开。{"tool":"spire_recap"} 回看最近一战，不动局面码。',
   '{"tool":"spire_notes","text":"本局战术"} 省略 text 只读，空串清空。',
   '{"tool":"spire_chat","limit":20} 查历史，可加 before 序号；队聊不占出牌锁。',
   '{"tool":"spire_say","name":"小星","text":"队伍短句"}  仅联机，先 spire_state 读取队聊。',
@@ -255,7 +269,7 @@ function cli(argv){
   function stop(){s.close();rl.close();process.stdin.pause();}
   process.once('SIGINT',stop);
   rl.once('close',()=>s.close());
-  console.log('0.7.0 · '+players+' 人 · 未连接。进局交棒后发送 {"tool":"spire_state"}；help 查看用法。');
+  console.log('0.7.1 · '+players+' 人 · 未连接。进局交棒后发送 {"tool":"spire_state"}；help 查看用法。');
   rl.on('line',async line=>{
     if(line==='quit')return stop();
     if(line==='help')return console.log(help);

@@ -37,6 +37,7 @@ internal static partial class Snapshot
         public readonly List<Row> Rows = new();
         public readonly List<Action> Actions = new();
         public PlayScope? Scope;
+        public int? Arrows;
         public bool RewardPage;
         public bool StopPlay;
         public bool HasActions => Actions.Count>0;

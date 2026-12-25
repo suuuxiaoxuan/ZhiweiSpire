@@ -233,6 +233,90 @@ test('replacement, cost change or dead target stops a plan',async()=>{
     await h.s.step(combo(code(await h.s.step(state))));a.equal(h.sent.length,1);
   }
 });
+test('native completion allows one post-play read per named card; mismatched evidence stays conservative',async()=>{
+  for(const wrong of [false,true]){
+    const h=bench(4),f=h.b.fight;f.actionScope=true;f.settlement={serial:0,finished:0};
+    const frame=code(await h.s.step(state));
+    const delays=[];h.reader.pause=async ms=>delays.push(ms);
+    h.after=b=>{
+      const i=h.sent.length;
+      b.party[0].stats.block++;
+      b.menu.choices.push({kind:'use',text:'药水'+i,tips:[]});
+      b.fight.settlement={serial:i,finished:wrong?999:i};
+    };
+    const r=await h.s.step({...combo(frame),endTurn:false});
+    a.equal(h.sent.length,2);a.equal(h.s.stats().reads,wrong?5:3);
+    a.deepEqual(delays,wrong?[16,90,16,90]:[16,16]);
+    a.match(r,/局面码/);a.match(r,/已结算/);
+  }
+});
+test('native receipt cannot skip target loss or close a still-visible card',async()=>{
+  const h=bench(),f=h.b.fight;f.actionScope=true;f.settlement={serial:5,finished:0};
+  const frame=code(await h.s.step(state));
+  h.after=b=>{b.fight.settlement={serial:6,finished:1};b.fight.enemies[0].targetable=false;};
+  await h.s.step(combo(frame));a.equal(h.sent.length,1);
+  const stuck=bench();Object.assign(stuck.b.fight,{actionScope:true,settlement:{serial:0,finished:0}});
+  await stuck.s.step(state);
+  stuck.play=()=>{stuck.b.fight.settlement={serial:1,finished:1};return submitted;};
+  a.match(await stuck.s.step(one),/结果未知/);a.equal(stuck.sent.length,1);
+});
+test('four-player four-card synthetic comparison: only the proof path avoids a second read',async()=>{
+  for(const native of [false,true]){
+    const h=bench(4),f=h.b.fight;f.actionScope=true;f.energy=4;
+    f.hand=Array.from({length:5},(_,i)=>({...f.hand[0],instance:i+1}));
+    if(native)f.settlement={serial:0,finished:0};
+    const frame=code(await h.s.step(state));
+    let waits=0;h.reader.pause=async ms=>{waits+=ms;};
+    h.after=b=>{
+      const i=h.sent.length;
+      b.party[0].stats.block+=4;
+      if(native)b.fight.settlement={serial:i,finished:i};
+    };
+    const result=await h.s.step({tool:'spire_sequence',frame,cards:[1,2,3,4].map(card=>({card,enemy:1}))});
+    a.match(result,/已结算.*已提交原手牌4/);
+    a.match(result,/局面码/);
+    a.equal(h.sent.length,4);
+    a.equal(h.s.stats().reads-1,native?4:8);a.equal(waits,native?64:720);
+  }
+});
+test('peer status churn does not starve a waiting local decision',async()=>{
+  const h=bench(4);idle(h);await h.s.step(state);
+  h.onRead=(b,i)=>{next(b);b.fight.actionScope=true;b.party[0].stats.block=i;b.fight.enemies[0].stats.hp+=1;};
+  a.match(await h.s.step(wait),/局面码/);a.equal(h.s.stats().waitReads,2);
+});
+test('mini mode keeps ordered dynamic numbers, new conditions, zero-arrow warnings and full expansion',async()=>{
+  const h=bench(),f=h.b.fight;f.actionScope=true;
+  f.hand[0].shotArrows=0;f.hand[0].name='重复射击+';f.hand[0].cost='X';
+  a.match(await h.s.step({...state,mini:true}),/施加 2 易伤/);
+  f.hand[0].body='施加 5 易伤。';
+  const text=await h.s.step(state);
+  a.match(text,/重复射击\+\(X\).*当前无可用箭矢.*\[5\]/);
+  a.doesNotMatch(text,/施加 5 易伤/);
+  a.match(await h.s.step({...state,full:true}),/施加 5 易伤/);
+  f.hand[0].body='若目标存活，施加 5 易伤。';
+  a.match(await h.s.step(state),/若目标存活/);
+  a.match(await h.s.step({tool:'spire_inspect',name:'重复射击+'}),/若目标存活/);
+  a.match(await h.s.step({...state,mini:123}),/布尔/);
+});
+test('newly exhausted arrows stop an unplayed shot; no end turn or blind substitution',async()=>{
+  const h=bench(),f=h.b.fight;f.actionScope=true;f.hand[1].shotArrows=1;
+  const frame=code(await h.s.step(state));h.after=b=>b.fight.hand[0].shotArrows=0;
+  a.match(await h.s.step(combo(frame)),/箭矢已耗尽/);a.equal(h.sent.length,1);
+});
+test('one automatic summary per battle; manual review is local and preserves the next choice',async()=>{
+  const h=bench();await h.s.step(state);
+  const req={tool:'spire_recap'};
+  a.match(await h.s.step(req),/尚无/);
+  h.b.recap={battle:h.b.fight.battle,partial:true,rows:h.b.party.map(p=>({seat:p.seat,
+    damage:20,absorbed:4,hpUp:2,blockGiven:3,buffs:0,debuffs:1,knockdowns:1}))};
+  h.b.fight=null;h.b.screen='Overlay';h.b.menu.choices=[{kind:'proceed',text:'继续',tips:[]}];
+  a.match(await h.s.step(state),/战后复盘·部分记录/);
+  const repeat=await h.s.step(state);a.doesNotMatch(repeat,/战后复盘/);
+  const reads=h.s.stats().reads;
+  a.match(await h.s.step(req),/其中击倒/);a.equal(h.s.stats().reads,reads);
+  h.click=()=>({v:1,status:'stale'});
+  await h.s.step({tool:'spire_action',frame:code(repeat),choice:'proceed1'});a.equal(h.sent.length,1);
+});
 test('orbs, compact dictionary, full and inspect',async()=>{
   const h=bench(),f=h.b.fight;f.actionScope=true;
   f.orbs={capacity:1,right:1,slots:[{name:'雷',passive:3,evoke:8}]};

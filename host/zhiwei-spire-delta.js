@@ -83,6 +83,7 @@ function hand(a,b,out) {
       change('星费',old.star||'无',c.star||'无'),change('类型',old.type,c.type),
       change('目标',old.target||'无',c.target||'无'),
       old.playable===c.playable?'':c.playable===null?'可用性未核实':c.playable?'当前可打出':'当前不可打出',
+      old.shot===c.shot?'':c.shot||'箭矢未核见',
       old.detail===c.detail?'':'说明 '+c.detail
     ]);
     if(text)updated.push('手牌'+c.slot+'：'+text);

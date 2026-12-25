@@ -23,7 +23,7 @@ internal static partial class Snapshot
     private sealed record Permit(View View, byte[] Board, long Deadline, object[]? Keys, PlayScope? Scope);
     private sealed record PlayScope(object Run,object Room,object Battle,object Me,int Seat,int Round,int Energy,int Stars,
         string Locale, Creature[] Party, CardModel[] Hand, Card[] Cards);
-    private static bool Matches(PlayScope a, PlayScope? b)
+    private static bool Matches(PlayScope a, PlayScope? b,int selected=-1)
     {
         if(b==null || !ReferenceEquals(a.Run,b.Run) || !ReferenceEquals(a.Room,b.Room) ||
             !ReferenceEquals(a.Battle,b.Battle) || !ReferenceEquals(a.Me,b.Me) || a.Seat!=b.Seat ||
@@ -34,7 +34,7 @@ internal static partial class Snapshot
             if(j<0)return false;
             var x=a.Cards[i];var y=b.Cards[j];
             if(x.Instance!=y.Instance || x.Name!=y.Name || x.Type!=y.Type || x.Target!=y.Target ||
-               x.Cost!=y.Cost || x.Star!=y.Star)return false;
+               x.Cost!=y.Cost || x.Star!=y.Star || i==selected && x.ShotArrows!=y.ShotArrows)return false;
         }
         return true;
     }
@@ -94,7 +94,11 @@ internal static partial class Snapshot
         var board = Capture(token, out var view, out var menu);
         if (view != null || menu?.HasActions == true)
         {
-            var bytes = JsonSerializer.SerializeToUtf8Bytes(board);
+            // A scoped play and scoped end-turn never compare board bytes.
+            // Serialize here only for legacy validation or other menu controls.
+            var scoped=menu?.Scope!=null;
+            var bytes=scoped && menu!.Rows.All(row=>row.Kind=="end")
+                ? Array.Empty<byte>() : JsonSerializer.SerializeToUtf8Bytes(board);
             var until = Environment.TickCount64 + 90000;
             if (view != null) latest = new Permit(view, bytes, until, menu?.Keys.ToArray(),menu?.Scope);
             if (menu?.HasActions == true) options = new MenuPermit(token!, menu.Keys.ToArray(), bytes, until,menu.Scope,menu.Rows.FindIndex(r=>r.Kind=="end")+1);
@@ -117,7 +121,7 @@ internal static partial class Snapshot
         if(now==null || old.Token!=req.Token || !ReferenceEquals(old.Battle,now.Battle))return "stale";
         if(req.Card<1 || req.Card>old.Hand.Length)return "invalid";
         if(req.Direct && permit.Scope!=null){
-            if(!Matches(permit.Scope,menu?.Scope))return "stale";
+            if(!Matches(permit.Scope,menu?.Scope,req.Card-1))return "stale";
         }else if(!SameActors(old.Enemies.Select(e=>e.Entity).ToArray(),now.Enemies.Select(e=>e.Entity).ToArray()) ||
             (permit.Keys!=null && (menu==null || !SameActors(permit.Keys,menu.Keys.ToArray()))) ||
             !ReferenceEquals(old.Me,now.Me) || !SameActors(old.Hand,now.Hand) || !SameActors(old.Party,now.Party) ||
@@ -168,15 +172,23 @@ internal static partial class Snapshot
         pending.Ui.Close();
     }
 
-    // Entry points share the same last-moment checks. Nothing is queued by
-    // this mod: capture, resolve and submit happen on the same scene tick.
+    // Entry points share the same last-moment checks. Capture, resolve and
+    // submit still happen on one scene tick, after any peer-only busy period.
     private static string Submit(Permit permit, Request request)
     {
         var issue = Resolve(permit, request, out var choice);
         if (issue != null || choice == null) return issue ?? "blocked";
         if (Environment.TickCount64 >= permit.Deadline || !request.TryCommit()) return "expired";
-        try { return choice.Card.TryManualPlay(choice.Target) ? "submitted" : "rejected"; }
-        catch (Exception) { return "unknown"; }
+        var facts=request.Direct && permit.Scope!=null && ReferenceEquals(observing?.Battle,permit.View.Battle)
+            ?observing:null;
+        try{
+            if(facts!=null && Rosters.TryGetValue(permit.View.Battle,out var roster))facts.Begin(choice,roster);
+        }catch{facts?.Cancel();}
+        try{
+            if(choice.Card.TryManualPlay(choice.Target))return "submitted";
+            facts?.Cancel();return "rejected";
+        }
+        catch (Exception) { facts?.Cancel();return "unknown"; }
     }
 
     private static void Decide(Request request, bool accept)
@@ -190,6 +202,44 @@ internal static partial class Snapshot
         Finish(active, result);
     }
 
+    // One original, uncommitted request may wait out a peer's active card.
+    // Never buffer an accepted command, an arbitrary busy state or a second
+    // request. A new read invalidates the permit. No fallback to a new ticket.
+    private static Request? peerWait;
+    private static bool PeerPlaying(Request r)
+    {
+        if(!PlayerOn || Mode!=PlayMode.Direct || !r.Direct || r.Option!=0 || r.Say!=null ||
+           latest is not {Scope:{} scope} permit || r.Token!=permit.View.Token ||
+           !r.Active || r.Card<1 || r.Card>scope.Hand.Length)return false;
+        try{
+            var manager=RunManager.Instance;
+            var cm=CombatManager.Instance;
+            if(manager.ActionExecutor is not {IsPaused:false,IsRunning:true,
+               CurrentlyRunningAction:MegaCrit.Sts2.Core.GameActions.PlayCardAction action} ||
+               ReferenceEquals(action.Player,permit.View.Me) ||
+               !scope.Party.Any(c=>ReferenceEquals(c,action.Player.Creature)))return false;
+            var run=manager.DebugOnlyGetState();
+            return manager.NetService is {IsConnected:true,IsGameLoading:false} &&
+                run!=null && !run.IsGameOver && ReferenceEquals(run,scope.Run) && ReferenceEquals(run.CurrentRoom,scope.Room) &&
+                ReferenceEquals(cm.DebugOnlyGetState(),scope.Battle) && permit.View.Battle.RoundNumber==scope.Round &&
+                cm.IsInProgress && !cm.IsPaused && !cm.IsOverOrEnding && !cm.PlayerActionsDisabled &&
+                cm.IsPartOfPlayerTurn(permit.View.Me) && !cm.IsPlayerReadyToEndTurn(permit.View.Me) &&
+                !cm.IsExecutingCardOrPotionEffect(permit.View.Me) &&
+                NTargetManager.Instance?.IsInSelection!=true && NModalContainer.Instance?.OpenModal==null;
+        }catch{return false;}
+    }
+    internal static void Dispatch(Request? incoming)
+    {
+        if(peerWait!=null && incoming!=null){
+            incoming.Reply.TrySetResult("blocked");incoming=null;
+        }
+        var req=peerWait??incoming;
+        if(req==null)return;
+        if(PeerPlaying(req)){peerWait=req;return;}
+        if(peerWait!=null && !req.Active && latest?.View.Token==req.Token){latest=null;options=null;}
+        peerWait=null;
+        Offer(req);
+    }
     internal static void Tick(ProposalPipe proposals)
     {
         long t = Environment.TickCount64;
@@ -197,7 +247,7 @@ internal static partial class Snapshot
         if (options != null && t >= options.Deadline) options = null;
         if (prompt != null && (!prompt.Request.Active || t >= prompt.Permit.Deadline))
             Finish(prompt, "expired");
-        if (proposals.Take() is { } req) Offer(req);
+        Dispatch(proposals.Take());
     }
 
     internal static void Offer(Request req)

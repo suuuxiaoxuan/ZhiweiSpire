@@ -307,7 +307,9 @@ class SpireReader {
         // outside the map. It is never evidence for suppressing a first view.
         if(this.bookmark?.run!==board.run||this.bookmark.act!==board.act)this.bookmark=null;
         board.manual=manual;
-        board.brief=manual&&combined&&frame.fight&&(frame.fight.actionScope||frame.fight.orbs||frame.fight.ended);
+        board.mini=manual&&this.mini===true;
+        board.brief=manual&&combined&&frame.fight&&!(board.mini&&frame.fight.phase==='Wait')&&
+          (frame.fight.actionScope||frame.fight.orbs||frame.fight.ended);
         board.scoped=combined&&frame.fight?.actionScope===true;
         const {text,event}=render(board,alsoInspect?STATE:name,args,callId,events,notice,prefix,this.bookmark);
         if(event){

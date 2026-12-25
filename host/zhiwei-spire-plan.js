@@ -63,6 +63,8 @@ function locate(b,step){
   const index=step.instance==null?step.card-1:hand.findIndex(c=>c.instance===step.instance);
   const issue=cardIssue(b,hand[index],step);
   if(issue)return {why:issue};
+  if(step.shotArrows>0 && !(hand[index].shotArrows>0))
+    return {why:'原有可用箭矢已耗尽或读数缺失，请重新决定'};
   return {packet:{token:ticket,card:index+1,enemy:step.enemy,player:step.player}};
 }
 function stepName(i,choice){
@@ -88,7 +90,7 @@ function checkPlan(b,a){
     // Only named cards are rebound across hands. Missing IDs on unrelated
     // cards do not block a play; all remaining faces are still compared.
     if(a.cards.length>1&&!pos(c.instance,2147483647))return invalid('无法跟踪这张牌的实例，不连出');
-    used.add(choice.card);plan.push({...choice,instance:c.instance});
+    used.add(choice.card);plan.push({...choice,instance:c.instance,shotArrows:c.shotArrows});
   }
   return {plan};
 }
@@ -176,9 +178,13 @@ function starsOK(f,g,c){
 function intentKey(b){
   const g=b.fight;
   return JSON.stringify([b.run,b.seat,b.floor,b.act,b.screen,g.battle,g.round,g.phase,g.ready,g.ended,
-    g.energy,g.stars,g.hand.map(c=>[c.instance,c.name,c.cost,c.star,c.type,c.target,c.playable]),
-    b.menu?.choices.map(c=>c.kind)]);
+    g.energy,g.stars,g.hand.map(c=>[c.instance,c.name,c.cost,c.star,c.type,c.target,c.playable,c.shotArrows]),
+    g.enemies.map(e=>[e.id,e.targetable,e.stats.hp!==0]),b.party.map(p=>p.stats.hp>0),
+    combatChoices(b)]);
 }
+// Potion targets can disappear during a teammate's turn. They are not
+// authority for a card. End-turn always resolves against the final menu.
+const combatChoices=b=>b.menu?.choices.filter(c=>c.kind!=='discard'&&c.kind!=='use').map(c=>c.kind);
 function changed(a,b,step,allowDraw=false){
   const f=a.fight,g=b.fight;
   if(!sameSeat(a,b)||a.screen!==b.screen||a.floor!==b.floor||a.act!==b.act||!g||f.battle!==g.battle||g.round!==f.round)return '已换战斗、回合或页面';
@@ -198,7 +204,7 @@ function changed(a,b,step,allowDraw=false){
       const prev=rest.find(r=>r.instance===c.instance);
       if(!prev||['name','type','target','cost','star'].some(k=>prev[k]!==c[k]))return '手牌身份、目标类型或费用变化';
     }
-    if(!eq(a.menu?.choices.map(x=>x.kind),b.menu?.choices.map(x=>x.kind)))return '可选操作变化';
+    if(!eq(combatChoices(a),combatChoices(b)))return '可选操作变化';
     if(step.enemy && !g.enemies.some(e=>e.id===step.enemy && e.targetable && e.stats.hp!==0))return '指定目标已失效';
     if(step.player && !(b.party[step.player-1]?.stats.hp>0))return '指定队友已失效';
     if(g.energy==null || g.energy<0 || g.stars<0)return '资源读数不可核对';
@@ -269,9 +275,12 @@ async function track(ctx,before,step,kind,label,index) {
   // Some menus expose the first button well before skip/locked rows. Wait
   // locally for those screens, not on each ordinary card play.
   const slowMenu=['chest','map','event','use'].includes(kind);
+  const marker=before.fight?.settlement;
+  const proof=step && before.fight.actionScope && pos(step.instance,2147483647) &&
+    Number.isSafeInteger(marker?.serial) && marker.serial>=0;
   const limit=ctx.manual?55:18,until=Date.now()+12000;
   for(let i=0;i<limit&&Date.now()<until;i++){
-    await ctx.delay(i<3?90:170);
+    await ctx.delay(proof&&i===0?16:i<3?90:170);
     if(!ctx.active())return {};
     let b;
     try { b=await ctx.read(); }
@@ -312,6 +321,13 @@ async function track(ctx,before,step,kind,label,index) {
     if(kind==='shop'&&!b.menu?.info.some(row=>row.startsWith('商店；'))){prev=null;continue;}
     if(kind&&kind!=='end'&&kind!=='gold'&&kind!=='openCards'&&kind!=='discard'&&
        !require('./decisions').effect(before,b,kind,index)){prev=null;continue;}
+    // v0.7.1: the native CardPlayFinished event identifies our physical
+    // card. It cannot replace hand, phase, counter, ticket or target checks.
+    if(proof&&!gap&&sameBattle&&available(g)&&g.actionScope&&b.screen===before.screen&&
+       b.floor===before.floor&&b.act===before.act&&g.settlement?.serial===marker.serial+1&&
+       g.settlement.finished===step.instance&&
+       (g.hand.length?nonce(g.ticket)&&g.ticket!==before.fight.ticket:nonce(b.menu?.ticket)&&b.menu.ticket!==before.fight.ticket))
+      return {board:b,stable:true};
     const key=step&&sameBattle&&g.actionScope&&available(g)?intentKey(b):kind?require('./decisions').withoutPaint(b):snapshot(b);
     if(!step&&key===(kind?require('./decisions').withoutPaint(before):snapshot(before))){prev=null;continue;}
     if(prev===key&&(!slowMenu||i>=5||b.fight&&kind==='map'))
@@ -497,4 +513,4 @@ function fact(old,next){
   const change=Number.isSafeInteger(old.deckSize)&&Number.isSafeInteger(b.deckSize)?'；牌组 '+old.deckSize+'→'+b.deckSize:'';
   return '已离开选牌页'+change+'。';
 }
-module.exports={rolling,quietCounter,definitions,prepare,changed,sequence,menu,rewards,settle,inspect,available,waiting,waitAfter,snapshot,sameSeat,fact,pause};
+module.exports={rolling,quietCounter,definitions,prepare,changed,sequence,menu,rewards,settle,inspect,available,waiting,waitAfter,snapshot,sameSeat,fact,pause,intentKey};

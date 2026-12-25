@@ -2,7 +2,7 @@
   "id": "ZhiweiSpire",
   "name": "Zhiwei Spire Companion",
   "author": "Astra",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "min_game_version": "0.115.0",
   "description": "Visible state and tooltips. In-run multiplayer team chat shared with peers and their connected agents. Separately opt in to card play and player choices. Every choice rechecks the active seat and screen.",
   "has_pck": false,

@@ -6,6 +6,8 @@ using System.Collections.Generic;
 using System.Text.Json;
 using Godot;
 using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Combat.History.Entries;
+using MegaCrit.Sts2.Core.Entities.Powers;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Merchant;
@@ -18,6 +20,8 @@ using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Cards.Holders;
 using MegaCrit.Sts2.Core.Nodes.Combat;
 using MegaCrit.Sts2.Core.Nodes.CommonUi;
+using MegaCrit.Sts2.Core.Nodes.Events;
+using MegaCrit.Sts2.Core.Nodes.Events.Custom.CrystalSphere;
 using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
 using MegaCrit.Sts2.Core.Nodes.RestSite;
 using MegaCrit.Sts2.Core.Nodes.Rewards;
@@ -56,8 +60,35 @@ namespace Godot {
 }
 namespace MegaCrit.Sts2.Core.Nodes.GodotExtensions {
     public class NClickableControl:CanvasItem {
+        public static class SignalName {public const string Released="Released";}
+        public bool released=true;
+        public bool HasConnections(string name)=>released&&name==SignalName.Released;
+        public Control.MouseFilterEnum MouseFilter;
         public int clicks; public bool IsEnabled=true, fault;
         public Action afterClick;public void ForceClick(){clicks++;afterClick?.Invoke();if(fault)throw new Exception("unknown");}
+    }
+}
+namespace MegaCrit.Sts2.Core.Nodes.Events {
+    public class NDivinationButton:Button {
+        public Control outline;
+        public override T GetNodeOrNull<T>(string path)=>path=="%Outline"?outline as T:null;
+    }
+}
+namespace MegaCrit.Sts2.Core.Nodes.Events.Custom.CrystalSphere {
+    public class NCrystalSphereScreen:Control {
+        public readonly Dictionary<string,Node> slots=new();
+        public T Slot<T>(string name,T n) where T:Node {
+            slots.Add("%"+name,n);n.parent=this;children.Add(n);return n;
+        }
+        public override T GetNodeOrNull<T>(string path)=>slots.GetValueOrDefault(path) as T;
+    }
+    public class NCrystalSphereCell:Button {
+        public class Tile {
+            public int X,Y;public bool IsHidden=true;
+            public object Item=>throw new Exception("must not read behind fog");
+        }
+        public Tile Entity=new();
+        public void Reveal(){Entity.IsHidden=false;MouseFilter=Control.MouseFilterEnum.Ignore;}
     }
 }
 namespace MegaCrit.Sts2.Core.Nodes.Screens.ScreenContext {
@@ -103,7 +134,7 @@ namespace MegaCrit.Sts2.Core.Nodes.Potions {
 }
 namespace MegaCrit.Sts2.Core.Models {
     public class Potion:PowerModel {
-        public Player Owner;public bool IsQueued,HasBeenRemovedFromState,throwRule,custom=true;
+        public new Player Owner;public bool IsQueued,HasBeenRemovedFromState,throwRule,custom=true;
         public bool PassesCustomUsabilityCheck=>throwRule?throw new Exception("rule unavailable"):custom;
         public string TargetType="AnyEnemy";public PotionUsage Usage=PotionUsage.CombatOnly;
         public int uses; public Creature selected;
@@ -141,7 +172,9 @@ namespace MegaCrit.Sts2.Core.Nodes.Screens.Map {
         public bool onScreen=true;public bool IsNodeOnScreen(NMapPoint p)=>onScreen;}
     public class NMapPoint:Button {public MapPoint Point=new();public MapPointState State;}
 }
-namespace MegaCrit.Sts2.Core.Nodes.Cards.Holders {public partial class NCardHolder {
+namespace MegaCrit.Sts2.Core.Nodes.Cards.Holders {
+    public class NPreviewCardHolder:NCardHolder{}
+    public partial class NCardHolder {
     public Outline CardHighlight=new();
     public Button Hitbox=new();public bool IsShowingUpgradedCard;
     public static class SignalName {public const string Pressed="Pressed";}
@@ -168,7 +201,10 @@ namespace MegaCrit.Sts2.Core.Nodes.Screens.CardSelection {
         public CanvasItem preview;
         public override T GetNodeOrNull<T>(string path) => path=="%UpgradeSinglePreviewContainer"?preview as T:null;
     }
-    public class NDeckTransformSelectScreen:NCardGridSelectionScreen{}
+    public class NDeckTransformSelectScreen:NCardGridSelectionScreen{
+        public CanvasItem preview;
+        public override T GetNodeOrNull<T>(string path) => path=="%PreviewContainer"?preview as T:null;
+    }
     public class NDeckEnchantSelectScreen:NCardGridSelectionScreen{}
     public class NCardRewardAlternativeButton:Button{}
     public class NChoiceSelectionSkipButton:Button{}
@@ -176,6 +212,12 @@ namespace MegaCrit.Sts2.Core.Nodes.Screens.CardSelection {
 namespace MegaCrit.Sts2.Core.Nodes.Screens {public class NRewardsScreen:CanvasItem{public bool IsComplete;}}
 namespace MegaCrit.Sts2.Core.Rewards {public class CardReward:MegaCrit.Sts2.Core.Nodes.Rewards.Reward{}}
 namespace MegaCrit.Sts2.Core.Nodes.Cards {
+    public class NTransformPreview:Control{
+        public Control before,after;
+        public override T GetNodeOrNull<T>(string path)=>(path switch{
+            "%Before"=>before,"%After"=>after,_=>null
+        }) as T;
+    }
     public class NCardBundle:CanvasItem{
         public Vector2 GlobalPosition;
         public Button Hitbox=new();
@@ -360,6 +402,66 @@ public static class PlayerCases {
         var reverse=Get("end");
         Must(Send(new Request(reverse.Token,1,1,0,true))=="submitted" && Send(reverse)=="stale","card reuse");
         Must(hand.Model.plays==1 && end.clicks==1,"duplicate or wrong action");
+        JsonElement noArrow,proof;
+        {
+            var history=cm.History;var enemy=board.node.Entity;
+            Request Play()=>new(Get("end").Token,1,1,0,true);
+            void Peer(bool busy){
+                manager.IsRunning=busy;
+                manager.CurrentlyRunningAction=busy?new MegaCrit.Sts2.Core.GameActions.PlayCardAction{Player=other}:null;
+            }
+            Request Delay(){
+                var r=Play();Peer(true);Snapshot.Dispatch(r);
+                Must(!r.Reply.Task.IsCompleted,"should hold only the original peer-busy request");return r;
+            }
+            var withdrawn=Delay();withdrawn.Withdraw("cancelled");Snapshot.Dispatch(null);Peer(false);
+            Must(withdrawn.Reply.Task.Result=="cancelled"&&hand.Model.plays==1,"played after cancellation");
+            var stopped=Delay();me.Energy++;Peer(false);Snapshot.Dispatch(null);
+            Must(stopped.Reply.Task.Result=="stale"&&hand.Model.plays==1,"played with changed energy");
+            var dead=Delay();enemy.IsHittable=false;Peer(false);Snapshot.Dispatch(null);
+            Must(dead.Reply.Task.Result!="submitted"&&hand.Model.plays==1,"target lost while waiting");enemy.IsHittable=true;
+            var obsolete=Delay();Read();Peer(false);Snapshot.Dispatch(null);
+            Must(obsolete.Reply.Task.Result=="stale"&&hand.Model.plays==1,"new read supersedes wait");
+            var waiting=Delay();other.Creature.Block++;Snapshot.Dispatch(null);
+            Must(!waiting.Reply.Task.IsCompleted,"early submission during peer action");
+            Peer(false);Snapshot.Dispatch(null);Snapshot.Dispatch(null);
+            Must(waiting.Reply.Task.Result=="submitted"&&hand.Model.plays==2,"peer animation must release once");
+            CardPlay Finish(Player player,bool auto=false,bool last=true)=>new(){Player=player,Card=hand.Model,
+                Target=enemy,IsAutoPlay=auto,IsLastInSeries=last};
+            history.Add(new CardPlayFinishedEntry{CardPlay=Finish(other)});
+            history.Add(new CardPlayFinishedEntry{CardPlay=Finish(me,true)});
+            history.Add(new CardPlayFinishedEntry{CardPlay=Finish(me,false,false)});
+            JsonElement Proof()=>Read().GetProperty("fight").GetProperty("settlement");
+            Must(Proof().GetProperty("serial").GetInt32()==0,"false play receipt");
+            history.Add(new CardPlayFinishedEntry{CardPlay=Finish(me)});
+            history.Add(new CardPlayFinishedEntry{CardPlay=Finish(me)});
+            proof=Proof();
+            Must(proof.GetProperty("serial").GetInt32()==1&&!Snapshot.WaitingForProof,"finish exactly once");
+            hand.Model.Tags.Add(CardTag.Shoot);arrows.visible=true;me.AvailableArrowCount=1;
+            var arrowPlay=Play();me.AvailableArrowCount=0;
+            Must(Send(arrowPlay)=="stale"&&hand.Model.plays==2,"arrows changed during shot");
+            noArrow=Read();
+            Must(noArrow.GetProperty("fight").GetProperty("hand")[0].GetProperty("playable").GetBoolean(),"legality is distinct from ammunition");
+            arrows.visible=false;
+            Must(Read().GetProperty("fight").GetProperty("hand")[0].GetProperty("shotArrows").ValueKind==JsonValueKind.Null,"hidden arrows");
+            hand.Model.Tags.Clear();
+            var knock=new MegaCrit.Sts2.Core.Models.Powers.KnockdownPower{Owner=enemy,Applier=other.Creature,Amount=3,Type=PowerType.Debuff};
+            history.Add(new PowerReceivedEntry{Amount=3,Applier=other.Creature,Power=knock});
+            enemy.Powers.Add(knock);
+            history.Add(new DamageReceivedEntry{Dealer=me.Creature,Receiver=enemy,UnblockedDamage=15,OverkillDamage=10,Props={attack=true}});
+            history.Add(new DamageReceivedEntry{Dealer=me.Creature,Receiver=enemy,UnblockedDamage=5});
+            history.Add(new DamageReceivedEntry{Dealer=other.Creature,Receiver=enemy,UnblockedDamage=4,Props={attack=true}});
+            enemy.Powers.Remove(knock);
+            board.node.bar.label.visible=false;
+            history.Add(new DamageReceivedEntry{Dealer=me.Creature,Receiver=enemy,UnblockedDamage=999});
+            board.node.bar.label.visible=true;
+            history.Add(new DamageReceivedEntry{Dealer=enemy,Receiver=me.Creature,BlockedDamage=8});
+            history.Add(new BlockGainedEntry{CardPlay=Finish(other),Receiver=me.Creature,Amount=13});
+            history.Add(new PowerReceivedEntry{Amount=2,Applier=other.Creature,Power=new PowerModel{Owner=me.Creature,Type=PowerType.Buff}});
+            history.Add(new PowerReceivedEntry{Amount=1,Applier=other.Creature,Power=new PowerModel{IsVisible=false,Owner=me.Creature,Type=PowerType.Buff}});
+            me.Creature.SetHp(10);me.Creature.SetHp(16);
+            Must(Read().GetProperty("recap").ValueKind==JsonValueKind.Null,"midfight summary");
+        }
         var expired=Get("end") with {Deadline=0};Must(Send(expired)=="expired","expired");
         end.fault=true;var fault=Get("end");Must(Send(fault)=="unknown" && Send(GetUnknown(fault))=="stale" && end.clicks==2,"unknown retried");
         static Request GetUnknown(Request r)=>new Request(r.Token,0,0,0,true,r.Option);
@@ -381,7 +483,13 @@ public static class PlayerCases {
         Must(manager.discards.Count==0&&jar.locks==0,"stale slot cannot discard");
         Must(Send(Get("discard"))=="submitted"&&jar.drops==0&&jar.locks==1,"not visual-only discard");
         Must(manager.discards.Single() is {Slot:1,Combat:true} action && action.Owner==me,"queue local slot");
-        var deck=Snapshot.ReadDeck();game.Holders.Clear();cm.IsInProgress=false;
+        var deck=Snapshot.ReadDeck();game.Holders.Clear();cm.End(run.CurrentRoom);
+        var recap=Read().GetProperty("recap");
+        var rows=recap.GetProperty("rows");
+        Must(rows[0].GetProperty("knockdowns").GetInt32()==1&&rows[0].GetProperty("buffs").GetInt32()==1&&
+            rows[0].GetProperty("blockGiven").GetInt32()==13&&rows[1].GetProperty("absorbed").GetInt32()==8&&
+            rows[1].GetProperty("hpUp").GetInt32()==6&&rows[1].GetProperty("damage").GetInt32()==20,"battle attribution");
+        run.Players.Reverse();Must(Read().GetProperty("recap").ValueKind==JsonValueKind.Null,"recap crossed seat");run.Players.Reverse();
         var map=NMapScreen.Instance;Top(map);map.IsOpen=true;
         var place=new NMapPoint();place.Point.coord=(1,2);
         var next=new NMapPoint{State=MapPointState.Untravelable};next.Point.coord=(2,3);next.Point.PointType="RestSite";
@@ -438,6 +546,47 @@ public static class PlayerCases {
             c1.Hitbox.clicks+c2.Hitbox.clicks+c3.Hitbox.clicks+alt.clicks==0,"reward must select holder, not hitbox");
         Use("alternative",alt);
         var picks=Read();
+        JsonElement transformBefore,transformAfter;
+        {
+            var transform=new NDeckTransformSelectScreen();Top(transform,true);
+            var pane=transform.preview=new Control{parent=transform};
+            var faces=new MegaCrit.Sts2.Core.Nodes.Cards.NTransformPreview{parent=pane};
+            var before=faces.before=new Control{parent=faces};
+            var after=faces.after=new Control{parent=faces};
+            var original=new NPreviewCardHolder{parent=before,Model=new CardModel{Title="打击"}};
+            var carousel=new NPreviewCardHolder{parent=after,Model=new CardModel{Title="轮播甲"}};
+            carousel.Hitbox.MouseFilter=Control.MouseFilterEnum.Ignore;
+            var confirm=new NConfirmButton{parent=pane};
+            transform.children.Add(pane);pane.children.AddRange(new Node[]{faces,confirm});
+            faces.children.AddRange(new Node[]{before,after});
+            before.children.Add(original);after.children.Add(carousel);
+            transformBefore=Read();
+            var choice=Get("confirm");
+            carousel.Model=new CardModel{Title="轮播乙"};
+            Must(Send(choice)=="submitted"&&confirm.clicks==1,"rotating example invalidated transform confirmation");
+            Must(Send(new Request(choice.Token,0,0,0,true,choice.Option))=="stale"&&confirm.clicks==1,"one-shot transform confirmation");
+            transformAfter=Read();
+            string Info()=>string.Join(" ",Menu().GetProperty("info").EnumerateArray().Select(x=>x.GetString()));
+            var fixedInfo=Info();
+            Must(fixedInfo.Contains("打击")&&!fixedInfo.Contains("轮播乙"),"example shown as a guaranteed result");
+            carousel.Model=new CardModel{Title="轮播丙"};
+            Must(Info()==fixedInfo&&Index(Menu(),"select")==0,"carousel changed displayed decision");
+            Stale("confirm",()=>original.Model=new CardModel{Title="打击"});
+            Stale("confirm",()=>original.Model=new CardModel{Title="防御"});
+            Stale("confirm",()=>original.visible=false);original.visible=true;
+            Stale("confirm",()=>confirm.IsEnabled=false);confirm.IsEnabled=true;
+            Stale("confirm",()=>pane.children[1]=new NConfirmButton{parent=pane});
+            pane.children[1]=confirm;
+            Stale("confirm",()=>after.children.Add(new NPreviewCardHolder{parent=after}));
+            after.children.RemoveAt(1);
+            Stale("confirm",()=>carousel.Hitbox.MouseFilter=Control.MouseFilterEnum.Stop);
+            Must(Info().Contains("轮播丙"),"fixed replacement suppressed");
+            Stale("confirm",()=>carousel.Model=new CardModel{Title="固定替换牌"});
+            carousel.Hitbox.MouseFilter=Control.MouseFilterEnum.Ignore;
+            Stale("confirm",()=>faces.after=null);
+            Stale("confirm",()=>carousel.Model=new CardModel{Title="预览结构不明"});
+            Must(confirm.clicks==1,"unexpected repeated transform click");
+        }
         var page=new NChooseABundleSelectionScreen();Top(page,true);
         var bundle=new MegaCrit.Sts2.Core.Nodes.Cards.NCardBundle();
         page.children.Add(bundle);bundle.Bundle.Add(c1.Model);bundle.CardNodes.Add(c1);
@@ -509,6 +658,76 @@ public static class PlayerCases {
         Stale("event",()=>b.Option.IsLocked=true);b.Option.IsLocked=false;
         Stale("event",()=>b.Event.Description.value="新的事件");
         var story=Read();Use("event",b);
+        JsonElement sphereBig,sphereSmall,sphereNext,sphereDone;
+        {
+            var sphere=new NCrystalSphereScreen();Top(sphere,true);
+            var fog=sphere.Slot("Cells",new Control());
+            var art=sphere.Slot("Items",new Control());
+            art.children.Add(new Label{Text="不能读的雾下物品"});
+            var left=sphere.Slot("DivinationsLeft",new Label{Text="剩余占卜：3"});
+            var done=sphere.Slot("ProceedButton",new NProceedButton{IsEnabled=false,visible=false});
+            var big=sphere.Slot("BigDivinationButton",new NDivinationButton());
+            var small=sphere.Slot("SmallDivinationButton",new NDivinationButton());
+            big.outline=new Control{parent=big};small.outline=new Control{parent=small,visible=false};
+            void Mode(bool large){big.outline.visible=large;small.outline.visible=!large;}
+            small.afterClick=()=>Mode(false);big.afterClick=()=>Mode(true);
+            var cells=new NCrystalSphereCell[11,11];
+            // Game creates a transparent hover layer in column-major order.
+            for(int x=0;x<11;++x)for(int y=0;y<11;++y){
+                var tile=cells[x,y]=new NCrystalSphereCell{parent=fog,A=0,Entity={X=x,Y=y}};
+                fog.children.Add(tile);
+                if(x==0&&y==0)tile.Reveal();
+            }
+            var target=cells[6,3];
+            sphereBig=Read();
+            Must(Index(Menu(),"event",121)>0,"no crystal sphere grid");
+            Request Pick(){
+                var v=Menu();int index=0;
+                foreach(var r in v.GetProperty("choices").EnumerateArray()){
+                    index++;
+                    if(r.GetProperty("text").GetString()=="占卜格 行4列7")
+                        return new Request(v.GetProperty("ticket").GetString(),0,0,0,true,index);
+                }
+                throw new Exception("missing crystal sphere target");
+            }
+            void Reject(Action change){var q=Pick();change();Must(Send(q)=="stale","stale sphere input");}
+            Reject(()=>Mode(false));Mode(true);
+            Reject(()=>left.Text="剩余占卜：2");left.Text="剩余占卜：3";
+            Reject(()=>target.Reveal());target.Entity.IsHidden=true;target.MouseFilter=Control.MouseFilterEnum.Stop;
+            Reject(()=>target.IsEnabled=false);target.IsEnabled=true;
+            Reject(()=>target.released=false);target.released=true;
+            Reject(()=>target.Entity=new(){X=6,Y=3});
+            Reject(()=>target.Entity.X=7);target.Entity.X=6;
+            Reject(()=>art.visible=false);art.visible=true;
+            Reject(()=>left.Text="剩余占卜：？");
+            Must(Index(Menu(),"event")==0,"charges unclear");left.Text="剩余占卜：3";
+            Reject(()=>small.outline.visible=true);
+            Must(Index(Menu(),"event",3)==0,"ambiguous mode may not spend a charge");Mode(true);
+            Reject(()=>done.visible=done.IsEnabled=true);
+            Must(Index(Menu(),"proceed")==0,"premature proceed");done.visible=done.IsEnabled=false;
+            Reject(()=>root.top=evt);Top(sphere,true);
+            Reject(()=>NModalContainer.Instance.OpenModal=new object());NModalContainer.Instance.OpenModal=null;
+            Reject(()=>fog.children.Remove(target));fog.children.Add(target);
+            Must(fog.children.Cast<NCrystalSphereCell>().All(c=>c.clicks==0),"spent a divination on stale input");
+            Use("event",small);
+            sphereSmall=Read();
+            Must(Index(Menu(),"proceed")==0&&target.clicks==0,"switch must not scry");
+            target.afterClick=()=>{target.Reveal();left.Text="剩余占卜：2";};
+            var pick=Pick();
+            Must(Send(pick)=="submitted"&&target.clicks==1,"wrong scry cell");
+            Must(Send(new Request(pick.Token,0,0,0,true,pick.Option))=="stale","scry replay");
+            sphereNext=Read();
+            Must(Index(Menu(),"event",121)==0&&fog.children.Cast<NCrystalSphereCell>().Sum(t=>t.clicks)==1,"repeat scry");
+            Use("event",big);
+            left.Text="剩余占卜：0";
+            Must(Menu().GetProperty("choices").GetArrayLength()==0,"no charges");
+            done.visible=done.IsEnabled=true;
+            left.visible=small.visible=big.visible=false;
+            sphereDone=Read();
+            Must(Index(Menu(),"event")==0,"scry after finish");
+            Use("proceed",done);
+            Must(b.clicks==1,"replayed payment");
+        }
         var chest=game.TreasureRoom=new NTreasureRoom();Top(chest);
         var box=new NTreasureButton();var relic=new NTreasureRoomRelicHolder();chest.children.AddRange(new Button[]{box,relic});
         Use("chest",box);Use("relic",relic);
@@ -523,7 +742,8 @@ public static class PlayerCases {
         var unknown=new CanvasItem();unknown.children.Add(new NProceedButton());Top(unknown,true);
         Must(Menu().GetProperty("choices").GetArrayLength()==0,"unknown overlay");
         Snapshot.PlayerOn=false;
-        return JsonSerializer.Serialize(new {ready,pots,deck,route,loot,picks,shop,story},Json);
+        return JsonSerializer.Serialize(new {ready,pots,deck,route,loot,picks,transformBefore,transformAfter,shop,story,
+            sphereBig,sphereSmall,sphereNext,sphereDone,noArrow,proof,recap},Json);
     }
 }
 }

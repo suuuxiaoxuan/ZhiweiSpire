@@ -18,6 +18,8 @@ using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Cards.Holders;
 using MegaCrit.Sts2.Core.Nodes.Combat;
 using MegaCrit.Sts2.Core.Nodes.CommonUi;
+using MegaCrit.Sts2.Core.Nodes.Events;
+using MegaCrit.Sts2.Core.Nodes.Events.Custom.CrystalSphere;
 using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
 using MegaCrit.Sts2.Core.Nodes.Potions;
 using MegaCrit.Sts2.Core.Nodes.RestSite;
@@ -202,7 +204,8 @@ internal static partial class Snapshot
             if(overlay!=null)
             {
                 if(!ReferenceEquals(overlay,top)){m.Stop("等待前台界面稳定。");return m;}
-                if(top is NRewardsScreen prizes)
+                if(top is NCrystalSphereScreen sphere)CrystalSphereMenu(m,sphere);
+                else if(top is NRewardsScreen prizes)
                 {
                     m.RewardPage=true;
                     m.Info.Add("战后奖励（每项分别决定）");
@@ -417,6 +420,102 @@ internal static partial class Snapshot
         }
         catch {return false;}
     }
+    // The paid event and its puzzle are different screens. The puzzle only
+    // binds the front overlay's controls; never inspect the artwork under fog.
+    private static void CrystalSphereMenu(Menu m,NCrystalSphereScreen screen)
+    {
+        m.StopPlay=true;
+        T? Part<T>(string path) where T:CanvasItem =>
+            screen.GetNodeOrNull<T>(path) is {} c && screen.IsAncestorOf(c)?c:null;
+        var proceed=Part<NProceedButton>("%ProceedButton");
+        var big=Part<NDivinationButton>("%BigDivinationButton");
+        var small=Part<NDivinationButton>("%SmallDivinationButton");
+        var count=Part<CanvasItem>("%DivinationsLeft");
+        if(proceed==null || big==null || small==null || count==null || ReferenceEquals(big,small)){
+            m.Stop("水晶球：未能核实占卜控件。");return;
+        }
+        if(Enabled(proceed)){
+            if(Shown(big)||Shown(small)||Shown(count)||proceed.IsSkip ||
+               !proceed.HasConnections(NClickableControl.SignalName.Released)){
+                m.Stop("水晶球：未能核实结束状态。");return;
+            }
+            m.Info.Add("水晶球｜占卜结束");
+            Proceed(m,proceed);return;
+        }
+        var grid=Part<CanvasItem>("%Cells");
+        if(grid==null || !Shown(grid) || !Shown(Part<CanvasItem>("%Items")) ||
+           !Shown(count) || !Shown(big) || !Shown(small)){
+            m.Info.Add("水晶球：等待格盘显示或结算。");return;
+        }
+        var numbers=System.Text.RegularExpressions.Regex.Matches(Caption(count),"[0-9]+");
+        if(numbers.Count!=1 || !int.TryParse(numbers[0].Value,out var left)){
+            m.Stop("水晶球：未能核实剩余次数。");return;
+        }
+        if(left==0){m.Info.Add("水晶球：等待占卜结束。");return;}
+        var large=big.GetNodeOrNull<CanvasItem>("%Outline");
+        var fine=small.GetNodeOrNull<CanvasItem>("%Outline");
+        if(large==null || fine==null || !big.IsAncestorOf(large) || !small.IsAncestorOf(fine)){
+            m.Stop("水晶球：未能核实占卜模式。");return;
+        }
+        // SetActive changes outline visibility, not the hover tween's opacity.
+        var active=large.IsVisibleInTree()==fine.IsVisibleInTree()?"待选择":large.IsVisibleInTree()?"大":"小";
+        m.Keys.AddRange(new object[]{grid,count,big,small,large,fine});
+        m.Info.Add($"水晶球｜余{left}次｜当前：{active}占卜");
+        m.Info.Add("大：中心及周围一圈；小：单格。切换不耗次数；每次点格消耗一次。只报雾格，不读雾下物品。");
+        void Switch(NDivinationButton button,string mode){
+            if(active!=mode && button.HasConnections(NClickableControl.SignalName.Released))
+                Button(m,button,screen,"event","切换占卜："+mode);
+        }
+        Switch(big,"大");Switch(small,"小");
+        if(active=="待选择")return;
+
+        // v0.115.0 creates 11x11 controls, X right and Y down. The cell
+        // itself is a transparent hover highlight even while clickable.
+        // Check the shown grid, tree visibility, fog and matching hit policy.
+        const int width=11;
+        var cells=new NCrystalSphereCell?[width*width];
+        foreach(var c in grid.GetChildren().OfType<NCrystalSphereCell>()){
+            if(!c.IsVisibleInTree() || c.Entity is not {} e ||
+               (uint)e.X>=width || (uint)e.Y>=width || cells[e.Y*width+e.X]!=null ||
+               c.MouseFilter!=(e.IsHidden?Control.MouseFilterEnum.Stop:Control.MouseFilterEnum.Ignore)){
+                m.Stop("水晶球：未能核实格子位置或雾面。");return;
+            }
+            cells[e.Y*width+e.X]=c;
+        }
+        foreach(var c in cells){
+            if(c==null){m.Stop("水晶球：未能核实完整格盘。");return;}
+            var e=c.Entity;
+            if(!e.IsHidden)continue;
+            if(!c.IsEnabled || !c.HasConnections(NClickableControl.SignalName.Released)){
+                m.Stop("水晶球：雾格尚未就绪。");return;
+            }
+            // Released is wired to OnCellReleased. Never also emit MouseReleased.
+            m.Add("event",$"占卜格 行{e.Y+1}列{e.X+1}",c,e,c.ForceClick);
+        }
+    }
+
+    // v0.115.0: the random transform animation reassigns *models* in
+    // noninteractive %After holders. A fixed replacement is still a real
+    // preview. Do not generalize this exception to other card selection UIs.
+    private static (NCardHolder[] Before,NCardHolder[] After)? TransformSlots(CanvasItem root)
+    {
+        var panels=Visible<MegaCrit.Sts2.Core.Nodes.Cards.NTransformPreview>(root).Take(2).ToArray();
+        if(panels.Length!=1)return null;
+        var panel=panels[0];
+        var before=panel.GetNodeOrNull<Control>("%Before");
+        var after=panel.GetNodeOrNull<Control>("%After");
+        if(before==null || after==null || ReferenceEquals(before,after) ||
+           !panel.IsAncestorOf(before) || !panel.IsAncestorOf(after) ||
+           before.IsAncestorOf(after) || after.IsAncestorOf(before) ||
+           !Shown(before) || !Shown(after))return null;
+        var inputs=Visible<NCardHolder>(before).ToArray();
+        var outputs=Visible<NCardHolder>(after).ToArray();
+        if(inputs.Length==0 || inputs.Length!=outputs.Length ||
+            inputs.Any(h=>h is not NPreviewCardHolder ||
+                h.CardNode is not {Visibility:ModelVisibility.Visible,Model:not null} face || !Shown(face)) ||
+            outputs.Any(h=>h is not NPreviewCardHolder || h.Hitbox==null))return null;
+        return (inputs,outputs);
+    }
     private static void SelectCards(Menu m,CanvasItem screen)
     {
         var context=screen switch{
@@ -437,10 +536,27 @@ internal static partial class Snapshot
         if(previews.Length>1){m.Stop("尚未核实唯一预览，请稍后重看。");return;}
         bool preview=previews.Length==1;
         if(preview)m.Info.Add("预览中；下层牌组不可点，仅核对后确认或返回。");
+        var transform=preview && screen is NDeckTransformSelectScreen ? TransformSlots(previews[0]!) : null;
+        if(transform is {} bound){
+            m.Keys.Add(previews[0]!);
+            // Pin the original ordered selection even for two copies with
+            // identical faces. Do not bind the card painted by the carousel.
+            foreach(var source in bound.Before){
+                m.Keys.Add(source);
+                m.Keys.Add(source.CardNode!.Model!);
+            }
+        }
         int i=0;
         var holders=screen is NCardRewardSelectionScreen page ? RewardHolders(page,m) : Visible<NCardHolder>(screen);
         foreach(var holder in holders)
         {
+            if(transform is {} slots && slots.After.Contains(holder) &&
+                holder.Hitbox.MouseFilter==Control.MouseFilterEnum.Ignore){
+                m.Keys.Add(holder);
+                m.Keys.Add(holder.Hitbox);
+                m.Info.Add("变化结果：轮换示例，不是确定结果。");
+                continue;
+            }
             if(holder.CardNode is not { Visibility:ModelVisibility.Visible, Model:{} card } node || !Shown(node))continue;
             ++i;
             // A preview/selection can change even if the remaining active
@@ -449,7 +565,10 @@ internal static partial class Snapshot
             var face=Describe(card,false,false);
             if(face.Name.Length==0)continue;
             if(preview){
-                if(previews[0]!.IsAncestorOf(holder))m.Info.Add("预览（不可点）："+Face(face));
+                if(previews[0]!.IsAncestorOf(holder)){
+                    var label=transform is {} pair && pair.Before.Contains(holder)?"待变化原牌（不可点）：":"预览（不可点）：";
+                    m.Info.Add(label+Face(face));
+                }
                 continue;
             }
             if(grid!=null && (!screen.IsAncestorOf(grid)||!grid.IsAncestorOf(holder)))continue;
@@ -496,8 +615,10 @@ internal static partial class Snapshot
                 if(cm.IsPlayerReadyToEndTurn(run.Players[i]))m.Info.Add($"{i+1}号位已结束回合");
             if(me.Character is Fool && Visible<NFoolCombatUi>(room.Ui).Any()){
                 m.Info.Add("旋律："+MelodyCmd.MelodyCount(me));
-                if(Visible<NFoolArrowUi>(room.Ui).Any()&&me.PlayerCombatState is {} local)
-                    m.Info.Add("可用箭矢："+local.AvailableArrowCount);
+                if(Visible<NFoolArrowUi>(room.Ui).Any()&&me.PlayerCombatState is {} local){
+                    m.Arrows=local.AvailableArrowCount;
+                    m.Info.Add("可用箭矢："+m.Arrows);
+                }
             }
             if(cm.IsPaused || !me.Creature.IsAlive || hand.InCardPlay || !Shown(hand))return;
             if(selecting)

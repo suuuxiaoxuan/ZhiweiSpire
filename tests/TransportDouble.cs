@@ -17,7 +17,7 @@ namespace Godot {
  public class TextServer{public enum AutowrapMode{WordSmart}}
  public class Colors{public static int Black=1;}
  public class Control:CanvasItem{
-  public enum FocusModeEnum{None}public enum MouseFilterEnum{Ignore}
+  public enum FocusModeEnum{None}public enum MouseFilterEnum{Stop,Pass,Ignore}
   public FocusModeEnum FocusMode; public MouseFilterEnum MouseFilter;
   public Vector2 Size,Position,CustomMinimumSize;
   public Rect GetViewportRect()=>new();public Vector2 GetGlobalMousePosition()=>new(); public TextServer.AutowrapMode AutowrapMode;

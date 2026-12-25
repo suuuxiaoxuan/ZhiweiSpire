@@ -52,6 +52,19 @@ function checkSeat(frame) {
 // 'body' here is the generic localized hover; per-instance text is inspection only.
 const kinds=new Set(['end','map','take','select','skip','proceed','confirm','back','alternative',
   'buy','remove','shop','rest','event','relic','chest','discard','use']);
+// Cell numbers refer to stable coordinates, not to the shrinking list of
+// remaining buttons. The wire still gets the index in the current ticket.
+function sphereState(frame){
+  if(frame?.screen!=='Overlay')return;
+  const title=frame.menu?.info?.[0];
+  if(title==='水晶球｜占卜结束')return {left:0,mode:''};
+  const match=/^水晶球｜余([1-9]\d*)次｜当前：(大|小|待选择)占卜$/u.exec(title);
+  if(match)return {left:Number(match[1]),mode:match[2]};
+}
+function sphereNumber(text){
+  const match=/^占卜格 行([1-9]|1[01])列([1-9]|1[01])$/u.exec(text);
+  return match?(Number(match[1])-1)*11+Number(match[2]):0;
+}
 function project(frame,player=false) {
   checkSeat(frame);
   const run = frame.run + ':' + frame.locale + ':' + frame.seat;
@@ -115,11 +128,13 @@ function project(frame,player=false) {
     check(raw.playable===null || typeof raw.playable==='boolean');
     const tags=tips(raw.tips).filter(t=>!info.includes(t));
     const slot=index+1, energy=cost(raw.cost), star=raw.star===null?'':cost(raw.star);
+    const arrows=raw.shotArrows==null?null:n(raw.shotArrows,0);
+    const shot=arrows===0?'〔射击× 当前无可用箭矢〕':arrows==null?'':'〔箭'+arrows+'〕';
     const detail=(info||'牌面说明未取得')+(tags.length?'〔'+tags.join('、')+'〕':'');
     const line=slot+'. '+name+' '+energy+'费'+(star?' '+star+'星':'')
-      +' '+type+(target?'·'+target:'')+(raw.playable===false?'〔当前不可打出〕':'')+'：'+detail;
+      +' '+type+(target?'·'+target:'')+(raw.playable===false?'〔当前不可打出〕':'')+shot+'：'+detail;
     addDetail(name,line);
-    return {slot,name,energy,star,type,target,playable:raw.playable,detail,line,
+    return {slot,name,energy,star,type,target,playable:raw.playable,detail,line,shot,
       instance:raw.instance==null?null:n(raw.instance,1,2147483647)};
   }
   const party=frame.party.map(p=>actor((p.seat===frame.seat?'自己':'队友')+p.seat,clean(p.name,96)||'?',p.stats));
@@ -174,17 +189,27 @@ function project(frame,player=false) {
     const m=frame.menu;
     const lines=list(m.info,256).map(s=>clean(s,1600)).filter(Boolean);
     const choices=list(m.choices,256);
+    const sphere=sphereState(frame),cells=new Set();
     check(choices.length?typeof m.ticket==='string'&&/^[a-f0-9]{32}$/.test(m.ticket):m.ticket===null);
     if(fight?.ticket && m.ticket)check(fight.ticket===m.ticket);
     for(const row of choices){
       check(kinds.has(row.kind));
       const text=clean(row.text,1600);
       check(text.length>0&&!text.endsWith('…〔截短〕'));
-      const code=row.kind+(codes.length+1);
+      const cell=sphere?.left && row.kind==='event' && sphereNumber(text);
+      const code=cell?'cell'+cell:row.kind+(codes.length+1);
       codes.push(code);
       labels.push(text);
-      lines.push(code+' · '+text);
+      if(cell){check(!cells.has(cell));cells.add(cell);}
+      else lines.push(code+' · '+text);
       tips(row.tips);
+    }
+    if(cells.size){
+      lines.push('格盘从左上起，向右再向下。· 已开，数字是雾格代号；用 choice:cell 加数字，如 cell'+cells.values().next().value+'。');
+      for(let y=0;y<11;y++)lines.push(Array.from({length:11},(_,x)=>{
+        const index=y*11+x+1;
+        return cells.has(index)?index:'·';
+      }).join(' '));
     }
     state.menu=(choices.length?'当前选择（spire_action）':'当前没有其他可执行项')+
       (lines.length?'\n'+lines.join('\n'):'');
@@ -213,4 +238,4 @@ function deckText(frame,page) {
   return ['本机'+seat+'号位 · 永久牌组 '+cards.length+' 张（非抽牌顺序，编号不可操作） · 第'+page+'页',
     ...lines,...(offset+10<cards.length?['还有下一页：page '+(page+1)]:[])].join('\n');
 }
-module.exports={project,stamp,deckText};
+module.exports={project,stamp,deckText,sphereState,sphereNumber};

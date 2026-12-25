@@ -27,7 +27,7 @@ Get-ChildItem -LiteralPath $game -Filter '*.dll' -File | Sort-Object Name | Wher
 } | ForEach-Object { $refs.Add([Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile($_.FullName)) }
 $trees=[Collections.Generic.List[Microsoft.CodeAnalysis.SyntaxTree]]::new()
 $opt=[Microsoft.CodeAnalysis.CSharp.CSharpParseOptions]::Default.WithLanguageVersion([Microsoft.CodeAnalysis.CSharp.LanguageVersion]::CSharp12)
-foreach($file in @('FramePipe.cs','Reader.cs','Roster.cs','ProposalPipe.cs','Play.cs','Player.cs','PlayerUI.cs','ConfirmUi.cs','Team.cs','Talk.cs')){
+foreach($file in @('FramePipe.cs','Reader.cs','Roster.cs','BattleFacts.cs','ProposalPipe.cs','Play.cs','Player.cs','PlayerUI.cs','ConfirmUi.cs','Team.cs','Talk.cs')){
   $code=[IO.File]::ReadAllText((Join-Path $PSScriptRoot "mod\$file"))
   $trees.Add([Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText($code,$opt,$file))
 }

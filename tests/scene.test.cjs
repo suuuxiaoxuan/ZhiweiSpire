@@ -31,6 +31,75 @@ test('player projection: reachable vote, no hidden nodes, shop, event, one rewar
   a.match(await ask('picks'),/select\d+ · 奖励牌/);
 });
 
+test('transform carousel is neither a new decision nor a settlement signal',async()=>{
+  const {withoutPaint,decision,effect}=require('../host/decisions');
+  const {transformBefore:x,transformAfter:y}=player;
+  a.notEqual(x.menu.ticket,y.menu.ticket);
+  a.equal(withoutPaint(x),withoutPaint(y));
+  a.equal(decision(y),'选择');
+  a.equal(effect(x,y,'confirm',0),false);
+  const ask=new SpireReader(async()=>y,'player').turn([]);
+  const out=await ask('spire_state',{full:true},{callId:'transform'});
+  a.match(out,/待变化原牌.*打击/);
+  a.match(out,/confirm1/);
+  a.doesNotMatch(out,/轮播甲|轮播乙/);
+});
+
+test('visible zero arrows annotate rather than override game legality; only credited facts in recap',async()=>{
+  const f=player.noArrow;
+  const run=new SpireReader(async()=>f,'player').turn([]);
+  const text=await run('spire_state',{full:true},{callId:'zero'});
+  a.match(text,/射击× 当前无可用箭矢/);
+  a.equal(f.fight.hand[0].playable,true);
+  a.equal(player.proof.finished,f.fight.hand[0].instance);
+  const {recap}=require('../host/decisions');
+  const report=recap(player.route);
+  a.match(report.text,/P1｜4｜13｜0｜0｜1\/1｜1/);
+  a.deepEqual(player.recap.links,[{from:1,to:2,factor:3,hits:1,hp:15}]);
+  a.match(report.text,/P1 击倒×3 → P2.*扣血15/);
+  a.match(report.text,/P2｜20｜0｜8｜6｜0\/0｜0/);
+  a.match(report.text,/协助增伤无法单独核算/);
+});
+test('crystal sphere: explicit switch, compact coordinates, current ticket and no repeat charge',async()=>{
+  const {menu,inspect}=require('../host/zhiwei-spire-plan');
+  const {decision,effect}=require('../host/decisions');
+  const {sphereBig:big,sphereSmall:small,sphereNext:next,sphereDone:done}=player;
+  const run=new SpireReader(async()=>big,'player').turn([]);
+  const text=await run('spire_state',{},{callId:'crystal'});
+  a.equal(decision(big),'选择');
+  a.match(text,/水晶球｜余3次｜当前：大占卜/);
+  a.match(text,/event1 · 切换占卜：小/);
+  a.match(text,/· 2 3 4 5 6 7 8 9 10 11\n12 13/);
+  a.match(text,/119 120 121/);
+  a.doesNotMatch(text,/不能读的雾下物品|占卜格 行|event2 ·/);
+  const start=inspect(small),after=inspect(next);
+  a.equal(start.codes.includes('cell1'),false);
+  const i=start.codes.indexOf('cell40');
+  a.equal(start.labels[i],'占卜格 行4列7');
+  a.equal(after.codes.includes('cell40'),false);
+  a.equal(after.labels[after.codes.indexOf('cell41')],'占卜格 行4列8');
+  a.equal(effect(big,small,'event',0),true);
+  a.equal(effect(big,next,'event',0),false);
+  a.equal(effect(small,done,'event',i),false);
+  const partial=structuredClone(next);
+  partial.menu.info=small.menu.info;
+  a.equal(effect(small,partial,'event',i),false);
+  partial.menu.info=next.menu.info;
+  partial.menu.choices=small.menu.choices;
+  a.equal(effect(small,partial,'event',i),false);
+  const one=structuredClone(small);
+  one.menu.info[0]=one.menu.info[0].replace('余3次','余1次');
+  a.equal(effect(one,done,'event',i),true);
+  a.deepEqual(inspect(done).codes,['proceed1']);
+  const sends=[];
+  const ctx={active:()=>true,delay:async()=>{},read:async()=>next,
+    act:async packet=>{sends.push(packet);return {v:1,status:'submitted'};}};
+  const result=await menu(ctx,small,{choice:'cell40'},start.codes);
+  a.equal(result.board?.menu.ticket,next.menu.ticket);
+  await menu(ctx,next,{choice:'cell40'},after.codes);
+  a.deepEqual(sends,[{token:small.menu.ticket,option:i+1}]);
+});
+
 test('v0.115.0 hides enemy numbers for suppressed, missing, transparent or foreign UI nodes',async()=>{
   const f=setup();
   for(const frame of frames.slice(9,17)){
