@@ -86,6 +86,13 @@ function session(players,reader){
       // Drop the ticket immediately; never hide a gap from a running plan.
       // Only a new read in the already verified solo run can bind again.
       if(b?.status!=='ok')chat.invalidate();
+      if(b?.status==='outside'&&b.v===1&&seat&&Array.isArray(b.party)&&sameSeat(seat,b)&&b.recap){
+        const final=recap(b);
+        if(final){
+          report=final;
+          close('本局结束。'+(final.id===deliveredReport?'':'\n'+final.text));throw Error('end');
+        }
+      }
       if(!solo&&seat&&(afterBoss||performance.now()<graceUntil||gapFrom!==undefined)&&b?.v===1&&['outside','transition'].includes(b.status)){
         gapFrom??=performance.now();
         if(performance.now()-gapFrom<20000)return {v:1,status:'transition'};
@@ -189,7 +196,9 @@ function session(players,reader){
   }
   async function perform(command){
     if(closed)return closed;
-    const {tool,...args}=command??{};
+    let {tool,...args}=command??{};
+    if(tool==='wait_for_decision')tool='spire_wait';
+    if(tool==='spire_brief'){tool='spire_state';args.brief=true;}
     if(!allowed.has(tool))return '未知工具，未执行。';
     if(!seat&&tool!=='spire_state')return '先用 spire_state 确认'+mode+'席位。';
     if(tool==='spire_chat')return chat.history(args);
@@ -198,11 +207,16 @@ function session(players,reader){
     if(tool==='spire_recap')return Object.keys(args).length?'复盘不接参数。':report?.text??'本次连接尚无已核见的战后复盘。';
     if(busy)return waiting?'正在等候，可发队聊，动作不排队。':'上一项还未完成，不排队。';
     const action=['spire_action','spire_sequence','spire_play'].includes(tool);
-    if('wait' in args&&!action)return '只在结束回合时合并 wait。';
+    if('wait' in args&&!action)return '仅出牌、连出或页面操作可合并 wait。';
+    if(tool==='spire_state' && 'brief' in args){
+      if(Object.keys(args).some(k=>!['brief','full','map'].includes(k)||typeof args[k]!=='boolean'))
+        return 'brief、full、map 只接受布尔值。';
+      reader.decisionBrief=args.brief;delete args.brief;
+    }
     if(tool==='spire_state' && 'mini' in args){
       if(Object.keys(args).some(k=>!['mini','full','map'].includes(k)||typeof args[k]!=='boolean'))
         return 'mini、full、map 只接受布尔值。';
-      reader.mini=args.mini;delete args.mini;
+      reader.decisionBrief=false;reader.mini=args.mini;delete args.mini;
     }
     if(!seat&&Object.keys(args).some(k=>!['full','map'].includes(k)||typeof args[k]!=='boolean'))
       return '首次读数只接 full、map 两项布尔参数。';
@@ -217,6 +231,10 @@ function session(players,reader){
         return await wait(args.timeoutMs??90000);
       }
       canMerge=false;receipt='';
+      // A foreground continuation never implies an end-turn or a scheduler
+      // request. A refusal, uncertain settlement or interrupted plan wins.
+      reader.untilDecision=action&&args.wait===true;
+      if(reader.untilDecision)delete args.wait;
       const sent=stats.cardRequests+stats.buttonRequests;
       if(action)stats.decisionsSent++;
       let result=await run(tool,args);
@@ -225,6 +243,8 @@ function session(players,reader){
         if(stats.cardRequests+stats.buttonRequests===sent){receipt='未提交';stats.notSubmitted++;}
         result='〔'+(receipt||'结果未知')+'〕'+result;
         if(receipt==='已结算'&&canMerge&&!closed)return result+'\n'+await wait(90000);
+        if(reader.untilDecision&&receipt==='已结算'&&seat&&!solo&&!closed&&gapFrom===undefined)
+          result+=(await chat.collect()??'\n队聊暂不可用。');
       }
       if(seat&&!solo&&!closed&&gapFrom===undefined&&tool==='spire_state')
         result+=(await chat.collect()??'\n队聊暂不可用。');
@@ -255,7 +275,8 @@ const help=[
   '{"tool":"spire_sequence","frame":"1234abcd","cards":[{"card":1,"enemy":2},{"card":3}],"endTurn":true}',
   '{"tool":"spire_action","frame":"1234abcd","choice":"map1"}',
    'player 只指定目标。只投自己一票。动作串遇额外抽牌仅续可核原牌，不代结束。结果未知不重试。',
-  '{"tool":"spire_wait","timeoutMs":90000} 本地等到决定或新队聊；结束回合可加 wait:true。',
+  '{"tool":"spire_brief"} 启用决策简报，spire_state 加 brief:false 恢复，full:true 临时展开。',
+  '{"tool":"wait_for_decision","timeoutMs":90000} 同 spire_wait。动作加 wait:true 等下一决定或队聊，不隐含结束；中断或未知立即返回。',
   '{"tool":"spire_state","mini":true} 极简战斗读数，false 还原，full:true 临时展开。{"tool":"spire_recap"} 回看最近一战，不动局面码。',
   '{"tool":"spire_notes","text":"本局战术"} 省略 text 只读，空串清空。',
   '{"tool":"spire_chat","limit":20} 查历史，可加 before 序号；队聊不占出牌锁。',
@@ -269,7 +290,7 @@ function cli(argv){
   function stop(){s.close();rl.close();process.stdin.pause();}
   process.once('SIGINT',stop);
   rl.once('close',()=>s.close());
-  console.log('0.7.1 · '+players+' 人 · 未连接。进局交棒后发送 {"tool":"spire_state"}；help 查看用法。');
+  console.log('0.8.0 · '+players+' 人 · 未连接。进局交棒后发送 {"tool":"spire_state"}；help 查看用法。');
   rl.on('line',async line=>{
     if(line==='quit')return stop();
     if(line==='help')return console.log(help);

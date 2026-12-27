@@ -4,7 +4,7 @@ const {sphereState,sphereNumber}=require('./zhiwei-spire-view');
 const choices=b=>b?.menu?.choices||[];
 const withoutPaint=b=>JSON.stringify([b.run,b.seat,b.act,b.floor,b.screen,b.fight?.battle,
   b.fight?.round,b.fight?.phase,b.fight?.ended,b.fight?.energy,b.fight?.stars,b.fight?.orbs,
-  b.fight?.hand,b.fight?.enemies,b.offers,b.gold,b.deckSize,b.menu?.info,choices(b),
+  b.fight?.hand,b.fight?.enemies,b.offers,b.gold,b.deckSize,b.menu?.info,b.menu?.grid,choices(b),
   b.potions?.map(p=>p.name),b.relics?.map(r=>r.name)]);
 function localVote(b){
   const prefix=b.seat+'号位已投 ';
@@ -32,7 +32,20 @@ const inventory=b=>JSON.stringify([b.gold,b.deckSize,b.potions,b.relics?.map(x=>
 const destinations=b=>JSON.stringify(choices(b).filter(c=>!['use','discard'].includes(c.kind)).map(c=>[c.kind,c.rewardId,c.text]));
 // A stable unrelated read (including HP, a teammate's vote or a new ticket)
 // does not confirm our click. The verdict refers to the UI, not item ownership.
+// Match only the requested instance on this exact screen. Other highlights,
+ // a changing prompt or an enabled confirm button are not selection receipts.
+function picked(a,b,index){
+  const p=a.menu?.grid,q=b.menu?.grid,id=choices(a)[index]?.pickId;
+  if(!p||!q||!Number.isSafeInteger(id)||p.preview||p.page!==q.page||p.min!==q.min||p.max!==q.max||
+     page(a)!==page(b)||p.selected.length+1!==q.selected.length||
+     p.selected.some(x=>x.instance===id||!q.selected.some(y=>y.instance===x.instance&&y.name===x.name)))return;
+  return q.selected.find(x=>x.instance===id);
+}
 function effect(a,b,kind,index){
+  if(a.menu?.grid){
+    if(kind==='select')return !!picked(a,b,index);
+    if(kind==='confirm'&&a.menu.grid.preview&&b.menu?.grid?.page===a.menu.grid.page)return false;
+  }
   const puzzle=kind==='event' && sphereState(a);
   if(puzzle?.left){
     const next=sphereState(b),text=choices(a)[index]?.text;
@@ -91,7 +104,9 @@ function compact(board,events){
   const previous=events.findLast(x=>x.base?.run===board.run)?.base;
   const prior=previous?.state;
   const out=[];
+  const brief=board.decisionBrief&&previous?.key===board.key;
   for(const x of b.actors.values()){
+    if(brief&&x.id.startsWith('队友')&&prior.actors.get(x.id)?.line===x.line)continue;
     const id=x.id.replace(/^(自己|队友)(\d)$/,'P$2');
     out.push(id+' '+x.name+(x.position?'('+x.position+')':'')+(x.targetable===false?'〔不可指向〕':'')+
       ' '+(x.hp==null?'HP?':x.hp<=0?'倒地':x.hp+'/'+x.max)+' B'+(x.block??'?')+
@@ -109,21 +124,58 @@ function compact(board,events){
   out.push('手'+(b.hand.partial?'〔不全〕':'')+'：'+(b.hand.cards.map(c=>{
     // Only elide prose that was delivered in this run. Preserve all
     // numbers, in text order; a changed condition still gets a full line.
-    const numeric=board.mini&&seenNumbers.has(template(c))?c.detail.match(/[+-]?\d+(?:\.\d+)?%?/gu):null;
+    const old=brief&&c.instance&&prior.hand?.cards.find(x=>x.instance===c.instance);
+    const numeric=board.mini&&(!old||key(c)!==key(old))&&seenNumbers.has(template(c))?c.detail.match(/[+-]?\d+(?:\.\d+)?%?/gu):null;
     if(!known.has(key(c))&&!numeric){details.push(c.line);known.add(key(c));}
     return c.slot+c.name+'('+c.energy+(c.star?'费/'+c.star+'星':'')+')'+(c.playable?'':c.playable===false?'×':'?')+
       (c.shot||'')+(numeric?'['+numeric.join('/')+']':'');
   }).join(' ')||'空'),...details);
   if(!board.mini||!prior||prior.items.gold!==b.items.gold||JSON.stringify(prior.items.potions)!==JSON.stringify(b.items.potions))
     out.push('药：'+(b.items.potions.map(x=>x.text).join(' ')||'无')+'｜金'+b.items.gold);
-  if(b.menu)out.push(...potionMenu(b.menu.split('\n').slice(1)));
+  if(b.menu){
+    const menu=potionMenu(b.menu.split('\n').slice(1));
+    // Keep current action ids even if the rest of the controls have not moved.
+    if(brief&&b.menu===prior.menu){
+      out.push('操作同前：'+board.codes.join(' '));
+    }else out.push(...menu);
+  }
   if(!prior||prior.items.relics.length!==b.items.relics.length)out.push('遗物：'+(b.items.relics.map(x=>x.text).join(' ')||'无'));
   else {
     const delta=b.items.relics.filter((x,i)=>x.text!==prior.items.relics[i].text);
     if(delta.length)out.push('遗物变化：'+delta.map(x=>x.text).join(' '));
   }
-  return {heading:(board.mini?'极简〔数值按牌面顺序〕 ':'')+'A'+board.act+' F'+board.floor+' T'+b.round+'｜P'+board.seat+' '+b.phase+' E'+r.energy+'/'+r.capacity+
+  return {heading:(board.decisionBrief?'决策简报〔未列同前〕 ':board.mini?'极简〔数值按牌面顺序〕 ':'')+'A'+board.act+' F'+board.floor+' T'+b.round+'｜P'+board.seat+' '+b.phase+' E'+r.energy+'/'+r.capacity+
     (r.stars==null?'':' 星'+r.stars)+' 抽'+r.draw+' 弃'+r.discard+' 耗'+r.exhaust,lines:out};
+}
+const number=x=>Number.isSafeInteger(x)&&x>=0;
+const title=x=>typeof x==='string'&&x.length>0&&x.length<=96&&!/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(x)?x:'未知';
+function highlights(r,lines){
+  const seat=x=>number(x)&&x>=1&&x<=r.rows.length;
+  let best=0,leaders=[];
+  for(const p of r.rows){
+    if(![p.overflow,p.peak,p.peakHp,p.peakExtra].every(number)||p.peak!==p.peakHp+p.peakExtra||
+       p.peakHp>p.damage||p.peakExtra>p.overflow)continue;
+    const peak=p.peak?'最高单击 '+title(p.peakCard)+' '+p.peak+'（扣血'+p.peakHp+'＋溢出'+p.peakExtra+'）':'未核见伤害';
+    lines.push('P'+p.seat+' 溢出 '+p.overflow+'｜'+peak);
+    if(p.peak>best){best=p.peak;leaders=[];}
+    if(best&&p.peak===best)leaders.push('P'+p.seat);
+  }
+  if(best)lines.push('可核对最高单击：'+leaders.join('/')+' '+best+'（不含格挡）');
+  if(!Array.isArray(r.kills))return;
+  if(number(r.killCount)&&r.killCount>6)lines.push('仅列最近六次可核对击杀。');
+  for(const k of r.kills.slice(-6)){
+    if(!k||!seat(k.seat)||![k.round,k.enemy,k.hp,k.overflow,k.hp+k.overflow].every(number)||
+       !k.round||!k.enemy||k.hp>r.rows[k.seat-1].damage||k.overflow>r.rows[k.seat-1].overflow)continue;
+    const trail=Array.isArray(k.trail)?k.trail.slice(-5).filter(t=>t&&seat(t.seat)&&typeof t.auto==='boolean')
+      .map(t=>'P'+t.seat+(t.auto?'自动·':'·')+title(t.name)+
+        (number(t.pen)&&t.pen<=10?'〔出牌前钢笔尖'+t.pen+'〕':'')).join(' → '):'';
+    const marks=Array.isArray(k.marks)?k.marks.filter(x=>x&&seat(x.from)&&x.from!==k.seat&&number(x.factor)&&x.factor>1&&
+      Array.isArray(r.links)&&r.links.some(y=>y?.from===x.from&&y.to===k.seat&&y.factor===x.factor&&y.hp>=k.hp&&y.hits>0))
+      .slice(0,3).map(x=>'P'+x.from+' 击倒×'+x.factor).join('、'):'';
+    lines.push('T'+k.round+' 击杀 敌'+k.enemy+' '+title(k.name)+'｜P'+k.seat+' '+title(k.card)+' '+
+      (k.hp+k.overflow)+'（扣血'+k.hp+'＋溢出'+k.overflow+'）'+
+      (marks?'｜命中时核见 '+marks:'｜队友增伤未知')+(trail?'\n同回合近牌（时间顺序，非归因）：'+trail:''));
+  }
 }
 function recap(frame){
   const r=frame?.recap;
@@ -141,7 +193,8 @@ function recap(frame){
        from===to||factor<2||from>r.rows.length||to>r.rows.length||hp>r.rows[to-1].damage)continue;
     lines.push('P'+from+' 击倒×'+factor+' → P'+to+' 在效果下命中'+hits+'次，扣血'+hp+'（已计入输出）');
   }
-  lines.push('扣血不计溢出；回血↑按受方生命回升。协助增伤无法单独核算，不作零。');
+  highlights(r,lines);
+  lines.push('扣血不计溢出；回血↑按受方生命回升。协助增伤无法单独核算，额外伤害未知，不作零。');
   return {id:r.battle,text:lines.join('\n')};
 }
-module.exports={decision,orbText,compact,potionMenu,withoutPaint,localVote,effect,recap};
+module.exports={decision,orbText,compact,potionMenu,withoutPaint,localVote,effect,picked,recap};

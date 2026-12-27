@@ -9,6 +9,8 @@ using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Entities.Powers;
 using MegaCrit.Sts2.Core.Models.Powers;
+using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.ValueProps;
@@ -20,11 +22,12 @@ internal static partial class Snapshot
     // Scene-thread only. Retain numbers, not history text, other hands,
     // account IDs or a copy of the run. Only attach on a local player read.
     private sealed class Totals {
-        public int Damage,Absorbed,HpUp,Buffs,Debuffs,Knockdowns,BlockGiven;
-        public object Export(int index)=>new {seat=index+1,damage=Damage,absorbed=Absorbed,
+        public long Damage,Overflow,Peak,PeakHp,PeakExtra,Absorbed,HpUp,Buffs,Debuffs,Knockdowns,BlockGiven;
+        public string PeakCard="";
+        public object Export(int index)=>new {seat=index+1,damage=Damage,overflow=Overflow,peak=Peak,peakHp=PeakHp,peakExtra=PeakExtra,peakCard=PeakCard,absorbed=Absorbed,
             hpUp=HpUp,buffs=Buffs,debuffs=Debuffs,knockdowns=Knockdowns,blockGiven=BlockGiven};
     }
-    private sealed record LastBattle(string Run,int Seat,string Party,object Recap);
+    private sealed record LastBattle(string Run,int Seat,string Party,object Recap,WeakReference<CombatRoom> Room);
     private static LastBattle? previousBattle;
     private static BattleFacts? observing;
     private sealed class BattleFacts
@@ -40,14 +43,55 @@ internal static partial class Snapshot
         private readonly Totals[] totals;
         private readonly int[] hp;
         private readonly Dictionary<Creature,Foe> foes=new(ReferenceEqualityComparer.Instance);
-        private readonly Dictionary<(int From,int To,int Factor),(int Hits,int Hp)> assists=new();
-        private int processed;
+        private readonly Dictionary<(int From,int To,int Factor),(int Hits,long Hp)> assists=new();
+        private readonly Roster ids;
+        private sealed record Played(int Seq,int Round,int Seat,string Name,bool Auto,int Instance,int? Pen=null);
+        private int? priorPen;
+        private readonly Queue<Played> recent=new();
+        private readonly Queue<Played> automatic=new();
+        private readonly Queue<object> kills=new();
+        private int processed,playIndex,autoIndex,killCount;
+        private static string Title(CardModel? card){
+            if(card==null)return "";
+            var t=Format(()=>card.Title);
+            return t.Length is >0 and <=96 && !t.Any(char.IsControl)?t:"";
+        }
+        private static void Keep<T>(Queue<T> log,T item,int max){
+            log.Enqueue(item);while(log.Count>max)log.Dequeue();
+        }
+        // Only observed public plays. A short same-round timeline is not
+        // evidence that preceding cards caused the kill or boosted its value.
+        private void Started(CardPlayStartedEntry entry){
+            var p=entry.CardPlay;
+            int seat=Array.FindIndex(party,c=>ReferenceEquals(c,p.Player.Creature))+1;
+            if(seat<=0)return;
+            Keep(recent,new Played(++playIndex,Battle.RoundNumber,seat,Title(p.Card),p.IsAutoPlay,
+                ReferenceEquals(p.Player,Me)?ids.CardNumber(p.Card):0,
+                !p.IsAutoPlay&&ReferenceEquals(p.Player,Me)&&ReferenceEquals(pending?.Card,p.Card)?priorPen:null),8);
+        }
+        private void EnemyHit(DamageReceivedEntry hit,Totals s){
+            int lost=hit.Result.UnblockedDamage,extra=hit.Result.OverkillDamage;
+            if(lost<0||extra<0){partial=true;return;}
+            s.Damage+=lost;s.Overflow+=extra;
+            long total=(long)lost+extra;
+            if(total>s.Peak){
+                s.Peak=total;s.PeakHp=lost;s.PeakExtra=extra;s.PeakCard=Title(hit.CardSource);
+            }
+            if(!hit.Result.WasTargetKilled)return;
+            var foe=foes[hit.Receiver];
+            var trail=recent.Where(x=>x.Round==Battle.RoundNumber).TakeLast(5)
+                .Select(x=>new {seat=x.Seat,name=x.Name,auto=x.Auto,pen=x.Pen}).ToArray();
+            ++killCount;
+            Keep(kills,(object)new {seat=Array.IndexOf(totals,s)+1,round=Battle.RoundNumber,
+                enemy=foe.Id,name=foe.Name,card=Title(hit.CardSource),hp=lost,overflow=extra,trail,
+                marks=Marks(hit).Select(m=>new {from=m.From,factor=m.Factor}).ToArray()},6);
+        }
         private bool partial,closed;
         private Choice? pending;
         private int number,serial,finished;
         private long sentAt;
         internal BattleFacts(CombatManager cm,RunState run,CombatRoom encounter,Player me,Roster roster){
-            Run=run;Me=me;room=encounter;Battle=room.CombatState;manager=cm;history=cm.History;id=roster.Id;
+            ids=roster;Run=run;Me=me;room=encounter;Battle=room.CombatState;manager=cm;history=cm.History;id=roster.Id;
             party=Run.Players.Select(p=>p.Creature).ToArray();
             totals=party.Select(_=>new Totals()).ToArray();
             hp=party.Select(c=>c.CurrentHp).ToArray();
@@ -89,24 +133,31 @@ internal static partial class Snapshot
         private bool VisibleEnemy(Creature? target)=>target!=null && foes.TryGetValue(target,out var foe) && NumbersVisible(foe);
         // Evidence of a powered hit under a visible modifier, NOT a
         // counterfactual. Never divide capped damage by the multiplier.
-        private void KnockdownHits(DamageReceivedEntry hit){
-            if(hit.Dealer==null || !hit.Result.Props.IsPoweredAttack() || hit.Result.UnblockedDamage<=0)return;
+        private IEnumerable<(int From,int To,int Factor)> Marks(DamageReceivedEntry hit){
+            if(hit.Dealer==null || !hit.Result.Props.IsPoweredAttack() || hit.Result.UnblockedDamage<=0)yield break;
             int to=Array.FindIndex(party,c=>ReferenceEquals(c,hit.Dealer));
-            if(to<0)return;
+            if(to<0)yield break;
             foreach(var mark in hit.Receiver.Powers.OfType<KnockdownPower>()){
                 if(!mark.IsVisible || mark.Amount<=1 || !ReferenceEquals(mark.Owner,hit.Receiver))continue;
                 int from=Array.FindIndex(party,c=>ReferenceEquals(c,mark.Applier));
-                if(from<0||from==to)continue;
-                var key=(from+1,to+1,mark.Amount);
+                if(from>=0&&from!=to)yield return (from+1,to+1,mark.Amount);
+            }
+        }
+        private void KnockdownHits(DamageReceivedEntry hit){
+            foreach(var key in Marks(hit).Distinct()){
                 var old=assists.GetValueOrDefault(key);
                 assists[key]=(old.Hits+1,old.Hp+hit.Result.UnblockedDamage);
             }
         }
         private void Count(CombatHistoryEntry e){
             switch(e){
-                case CardPlayFinishedEntry end when pending is {} request:
+                case CardPlayStartedEntry start:Started(start);break;
+                case CardPlayFinishedEntry end:
                     var play=end.CardPlay;
-                    if(!play.IsAutoPlay && play.IsLastInSeries && ReferenceEquals(play.Player,Me) &&
+                    if(play.IsAutoPlay && ReferenceEquals(play.Player,Me))
+                        Keep(automatic,new Played(++autoIndex,Battle.RoundNumber,Array.IndexOf(party,Me.Creature)+1,
+                            Title(play.Card),true,ids.CardNumber(play.Card)),16);
+                    if(pending is {} request && !play.IsAutoPlay && play.IsLastInSeries && ReferenceEquals(play.Player,Me) &&
                        ReferenceEquals(play.Card,request.Card) && ReferenceEquals(play.Target,request.Target)){
                         pending=null;finished=number;++serial;
                     }
@@ -115,7 +166,8 @@ internal static partial class Snapshot
                     if(Seat(hit.Receiver) is {} defender)defender.Absorbed+=hit.Result.BlockedDamage;
                     else if(VisibleEnemy(hit.Receiver)){
                         var source=Seat(hit.Dealer)??Seat(hit.Dealer?.PetOwner?.Creature);
-                        if(source!=null)source.Damage+=hit.Result.UnblockedDamage;
+                        if(source!=null)EnemyHit(hit,source);
+                        else if(hit.Result.UnblockedDamage>0||hit.Result.OverkillDamage>0)partial=true;
                         KnockdownHits(hit);
                     }
                     else if(Seat(hit.Dealer)!=null)partial=true;
@@ -152,15 +204,21 @@ internal static partial class Snapshot
                 var links=assists.Select(pair=>new {from=pair.Key.From,to=pair.Key.To,factor=pair.Key.Factor,
                     hits=pair.Value.Hits,hp=pair.Value.Hp}).ToArray();
                 previousBattle=new(Tag(Run),Array.FindIndex(party,c=>ReferenceEquals(c,Me.Creature))+1,
-                    PartyKey(Run),new {battle=id,partial,rows,links});
+                    PartyKey(Run),new {battle=id,partial,rows,links,killCount,kills=kills.ToArray(),settlement=Evidence()},new(room));
             }catch{previousBattle=null;}
             finally{Stop();}
         }
         internal void Begin(Choice choice,Roster roster){
-            Update();number=roster.CardNumber(choice.Card);pending=choice;sentAt=Environment.TickCount64;
+            Update();number=roster.CardNumber(choice.Card);priorPen=null;
+            try{
+                var pen=Me.Relics.SingleOrDefault(r=>r.ShowCounter&&CounterKind(r)=="PenNib");
+                if(pen!=null)priorPen=pen.DisplayAmount;
+            }catch{ /* Unknown is not a trigger. */ }
+            pending=choice;sentAt=Environment.TickCount64;
         }
         internal void Cancel()=>pending=null;
         internal bool BrieflyWait=>pending!=null && Environment.TickCount64-sentAt<165;
+        private object Evidence()=>new {serial,finished,autoIndex,automatic=automatic.ToArray()};
         internal object Observe(Foe[] visible){
             if(pending!=null && Environment.TickCount64-sentAt>12000)pending=null;
             foes.Clear();
@@ -168,7 +226,7 @@ internal static partial class Snapshot
                 if(NumbersVisible(foe))foes.Add(foe.Entity,foe);
                 else partial=true;
             Update();
-            return new {serial,finished};
+            return Evidence();
         }
     }
     private static string PartyKey(RunState run)=>string.Join("/",run.Players.Select(p=>TagForSeat(p)));

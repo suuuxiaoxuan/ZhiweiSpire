@@ -77,7 +77,7 @@ internal static partial class Snapshot
         if(!press.IsActionPressed(MegaInput.select))throw new InvalidOperationException();
         receive(press);
     }
-    private static void CardOption(Menu m,NCardHolder holder,CardModel card,string text,Tip[]? tips=null,bool reward=false)
+    private static void CardOption(Menu m,NCardHolder holder,CardModel card,string text,Tip[]? tips=null,bool reward=false,int? pickId=null)
     {
         if(!Shown(holder) || !Enabled(holder.Hitbox) || !holder.HasConnections(NCardHolder.SignalName.Pressed))return;
         m.Keys.Add(holder.Hitbox);
@@ -87,7 +87,7 @@ internal static partial class Snapshot
             if(!reward)SelectControl(holder._GuiInput);
             else if(holder.EmitSignal(NCardHolder.SignalName.Pressed,holder)!=Error.Ok)
                 throw new InvalidOperationException();
-        },tips);
+        },tips,pickId:pickId);
     }
     private static void Proceed(Menu m,NProceedButton? button)
     {
@@ -516,6 +516,33 @@ internal static partial class Snapshot
             outputs.Any(h=>h is not NPreviewCardHolder || h.Hitbox==null))return null;
         return (inputs,outputs);
     }
+    // Read only the local selection of a known foreground grid. A hover
+    // outline, preview copy, text prompt or successful click is not evidence.
+    private sealed class PickPage {
+        public readonly string Id=Guid.NewGuid().ToString("N");
+        public readonly Roster Numbers=new();
+        public readonly HashSet<CardModel> Seen=new(ReferenceEqualityComparer.Instance);
+    }
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<CanvasItem,PickPage> pickPages=new();
+    private static GridState? Selection(CanvasItem screen,bool preview){
+        if(screen is not (NDeckUpgradeSelectScreen or NDeckCardSelectScreen or NDeckTransformSelectScreen or NDeckEnchantSelectScreen))return null;
+        try{
+            const System.Reflection.BindingFlags flags=System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance;
+            var type=screen.GetType();
+            if(type.GetField("_prefs",flags)?.GetValue(screen) is not MegaCrit.Sts2.Core.CardSelection.CardSelectorPrefs prefs ||
+               prefs.MaxSelect is <2 or >256 || prefs.MinSelect<0 || prefs.MinSelect>prefs.MaxSelect ||
+               type.GetField("_selectedCards",flags)?.GetValue(screen) is not IEnumerable<CardModel> cards)return null;
+            var page=pickPages.GetValue(screen,_=>new PickPage());
+            if(!preview)foreach(var holder in Visible<NCardHolder>(screen))
+                if(holder.CardNode is {Visibility:ModelVisibility.Visible,Model:{} model} shown && Shown(shown))page.Seen.Add(model);
+            var bound=cards.Take(prefs.MaxSelect+1).ToArray();
+            if(bound.Length>prefs.MaxSelect || bound.Any(c=>!page.Seen.Contains(c)) ||
+                bound.Distinct(ReferenceEqualityComparer.Instance).Count()!=bound.Length)return null;
+            var items=bound.Select(c=>new Picked(page.Numbers.CardNumber(c),Format(()=>c.Title))).ToArray();
+            if(items.Any(x=>string.IsNullOrWhiteSpace(x.Name)))return null;
+            return new GridState(page.Id,prefs.MinSelect,prefs.MaxSelect,preview,items);
+        }catch{return null;}
+    }
     private static void SelectCards(Menu m,CanvasItem screen)
     {
         var context=screen switch{
@@ -535,6 +562,12 @@ internal static partial class Snapshot
             .Where(p=>p!=null&&screen.IsAncestorOf(p)&&Shown(p)).ToArray();
         if(previews.Length>1){m.Stop("尚未核实唯一预览，请稍后重看。");return;}
         bool preview=previews.Length==1;
+        m.Grid=Selection(screen,preview);
+        if(m.Grid is {} selection){
+            m.Info.Add($"已选 {selection.Selected.Length}/{selection.Max}（至少 {selection.Min}）"+
+                (selection.Selected.Length==0?"":"："+string.Join("、",selection.Selected.Select(x=>$"{x.Name}#{x.Instance}")))+
+                (preview?"；等待确认，尚未办理":"；选中不等于确认"));
+        }
         if(preview)m.Info.Add("预览中；下层牌组不可点，仅核对后确认或返回。");
         var transform=preview && screen is NDeckTransformSelectScreen ? TransformSlots(previews[0]!) : null;
         if(transform is {} bound){
@@ -580,7 +613,17 @@ internal static partial class Snapshot
             var text=screen is NCardRewardSelectionScreen?$"奖励牌{i} · {face.Name}":Face(face);
             if(screen is NDeckCardSelectScreen && OutlineShown(holder))text="〔高亮〕"+text;
             if(screen is not NCardRewardSelectionScreen && holder.IsShowingUpgradedCard)text+="（显示升级面）";
-            CardOption(m,holder,card,text,face.Tips,screen is NCardRewardSelectionScreen);
+            int? pick=null;
+            if(m.Grid is {} status){
+                pick=pickPages.GetValue(screen,_=>new PickPage()).Numbers.CardNumber(card);
+                if(status.Selected.Any(x=>x.Instance==pick)){
+                    // Do not expose a toggle-off action as another select.
+                    m.Info.Add($"已选 #{pick} · "+face.Name+"（不重复点）");
+                    continue;
+                }
+                text=$"#{pick} · "+text;
+            }
+            CardOption(m,holder,card,text,face.Tips,screen is NCardRewardSelectionScreen,pick);
         }
         var controls=preview?previews[0]!:screen;
         foreach(var alt in Visible<NCardRewardAlternativeButton>(controls))

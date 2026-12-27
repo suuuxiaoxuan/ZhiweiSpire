@@ -170,3 +170,54 @@ test('engine instance ids track visually identical holder swaps; only old-to-new
   a.match(text,/移位（旧→新）2→1、1→2/);a.doesNotMatch(text,/instance|合成手牌|易伤|金币/);
 });
 
+
+test('two same-name upgrades: instance receipt at 1/2, separate preview at 2/2',async()=>{
+  const {gridBefore:b,gridOne:x,gridTwo:y}=player;
+  const {inspect,menu}=require('../host/zhiwei-spire-plan'),{effect}=require('../host/decisions');
+  const ids=b.menu.choices.map(c=>c.pickId);
+  a.equal(ids.length,2);a.notEqual(ids[0],ids[1]);
+  a.deepEqual(x.menu.grid.selected.map(p=>p.instance),[ids[0]]);
+  a.equal(x.menu.choices[0].pickId,ids[1]);
+  a.deepEqual(inspect(x).codes,['select2']);
+  a.match(inspect(x).state.menu,/已选 1\/2.*合成手牌#/);
+  a.equal(y.menu.grid.preview,true);
+  a.deepEqual(y.menu.grid.selected.map(p=>p.instance),ids);
+  a.match(inspect(y).state.menu,/已选 2\/2/);
+  a.deepEqual(inspect(y).codes,['confirm1']);
+  for(const [before,after,rx] of [[b,x,/已选 1\/2.*选中不等于确认/],[x,y,/已选 2\/2.*尚未确认/]]){
+    let presses=0;
+    const r=await menu({manual:true,read:async()=>after,delay:async()=>{},active:()=>true,act:async q=>{
+      a.equal(q.option,1);presses++;return {v:1,status:'submitted'};
+    }},before,{choice:before===b?'select1':'select2'},inspect(before).codes);
+    a.match(r.text,rx);a.equal(presses,1);
+  }
+  a.equal(effect(b,x,'select',1),false);
+  a.equal(effect(y,y,'confirm',0),false);
+});
+test('a hover, another grid, the wrong copy and replacing an earlier pick never confirm',()=>{
+  const {gridBefore:b,gridOne:x,gridTwo:y}=player;
+  const {effect}=require('../host/decisions'),{inspect}=require('../host/zhiwei-spire-plan');
+  const paint=structuredClone(b);paint.menu.choices[0].text+='〔高亮〕';
+  a.equal(effect(b,paint,'select',0),false);
+  const other=structuredClone(x);other.menu.grid.page='b'.repeat(32);
+  a.equal(effect(b,other,'select',0),false);
+  const swapped=structuredClone(y);swapped.menu.grid.selected[0].instance+=50;
+  a.equal(effect(x,swapped,'select',0),false);
+  const dup=structuredClone(x);dup.menu.choices[0].pickId=dup.menu.grid.selected[0].instance;
+  a.throws(()=>inspect(dup));
+});
+test('scene history separates overflow from actual loss and keeps attribution and timeline apart',()=>{
+  const r=require('../host/decisions').recap(player.route);
+  a.match(r.text,/P2 溢出 10｜最高单击 合成手牌 25（扣血15＋溢出10）/);
+  a.match(r.text,/可核对最高单击：P2 25/);
+  a.match(r.text,/击杀 敌1 .*P2 合成手牌 25/);
+  a.match(r.text,/时间顺序，非归因.*P1·合成手牌 → P2·合成手牌/);
+  a.doesNotMatch(r.text,/999/);
+  a.match(r.text,/出牌前钢笔尖8/);
+  a.match(r.text,/命中时核见 P1 击倒×3/);
+  a.equal(player.terminal.recap.battle,player.recap.battle);
+  a.equal(player.proof.autoIndex,1);
+  a.equal(player.proof.automatic.length,1);
+  a.equal(player.proof.automatic[0].seat,2);
+});
+

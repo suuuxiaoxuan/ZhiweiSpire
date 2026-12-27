@@ -207,7 +207,7 @@ function render(board,name,args,id,events,notice,prefix,cached) {
     let left=0;
     for(const t of board.glossary.values()) {
       const old=seen.get(t.id);
-      if(old?.rule===t.rule||(!old&&[...seen.values(),...terms].some(x=>x.rule===t.rule&&x.name===t.name&&x.body===t.body)))continue;
+      if(!(args.full&&board.decisionBrief)&&(old?.rule===t.rule||(!old&&[...seen.values(),...terms].some(x=>x.rule===t.rule&&x.name===t.name&&x.body===t.body))))continue;
       const next='\n'+(old?'〔词条说明有变〕':'〔首见〕')+line(t);
       if(text.length+next.length>MAX_TEXT-80){left++;continue;}
       text+=next;
@@ -307,7 +307,8 @@ class SpireReader {
         // outside the map. It is never evidence for suppressing a first view.
         if(this.bookmark?.run!==board.run||this.bookmark.act!==board.act)this.bookmark=null;
         board.manual=manual;
-        board.mini=manual&&this.mini===true;
+        board.decisionBrief=manual&&this.decisionBrief===true;
+        board.mini=manual&&(this.mini===true||board.decisionBrief);
         board.brief=manual&&combined&&frame.fight&&!(board.mini&&frame.fight.phase==='Wait')&&
           (frame.fight.actionScope||frame.fight.orbs||frame.fight.ended);
         board.scoped=combined&&frame.fight?.actionScope===true;
@@ -352,7 +353,10 @@ class SpireReader {
         };
         const finish=async(r,prior)=>{
           if(!active()||!r.board&&!r.refresh)return r.text;
-          if(manual&&r.wait&&this.localWait){this.localWait();return r.text;}
+          if(manual&&this.localWait&&(r.wait||this.untilDecision&&r.waitable&&r.board&&
+               !require('./decisions').decision(r.board))){
+            this.localWait();return r.text;
+          }
           // A known refusal gets at most one local observation, never another
           // command. A settled action already carries that observation.
           const textBefore=r.text+(r.refresh?'有新码时重新选择，不照旧重发。':'');

@@ -403,3 +403,162 @@ test('chat wire is separate, typed and bounded',async()=>{
   a.equal(line,'S2 '+msg.run+' 3 2 '+Buffer.from(msg.name).toString('base64')+' '+Buffer.from(msg.text).toString('base64')+'\n');
   a.throws(()=>say({...msg,seat:4}));a.throws(()=>say({...msg,name:'abcd [AI]'}));
 });
+
+test('specific refusal refreshes once, labels non-submission; no arbitrary pipe explanation',async()=>{
+  for(const [reason,rx] of [['hand',/手牌实例/],['resource',/能量或星数/],['recipient',/目标生命/],
+    ['seat',/本机或队伍席位/],['selection',/多选进度/],['!!TEST!!',/局面、席位/]]){
+    const h=bench(4,2);await h.s.step(state);h.play=()=>({v:1,status:'stale',reason});
+    const r=await h.s.step({...one,wait:true});
+    a.match(r,rx);a.match(r,/未提交/);a.doesNotMatch(r,/!!TEST!!/);a.match(r,/局面码/);
+    a.equal(h.sent.length,1);a.equal(h.s.stats().reads,2);a.equal(h.s.stats().waits,0);
+  }
+});
+function cascade(){
+  const h=bench(4,2),f=h.b.fight;
+  f.actionScope=true;f.settlement={serial:10,finished:9,autoIndex:2,automatic:[]};
+  f.hand[0].name='啾 副歌';f.hand[1].name='锯齿箭矢';
+  f.hand.push({...f.hand[1],instance:3,name:'金斧'});
+  h.after=()=>{
+    f.hand.shift();
+    f.settlement={serial:11,finished:1,autoIndex:3,automatic:[
+      {seq:3,auto:true,seat:2,round:1,instance:2,name:'锯齿箭矢'}]};
+  };
+  return h;
+}
+const plan3={tool:'spire_sequence',cards:[1,2,3].map(card=>({card,enemy:1})),endTurn:true,wait:true};
+test('autoplay: explain the exact proven prefix, omit collateral from pending, no automatic end',async()=>{
+  const h=cascade();await h.s.step(state);
+  const r=await h.s.step(plan3);
+  a.match(r,/主动打出：啾 副歌#1｜连带打出：锯齿箭矢#2｜尚未主动提交：金斧#3｜当前结束：可/);
+  a.match(r,/已停.*自动出牌.*未提交结束回合/);
+  a.equal(h.sent.length,1);a.equal(h.s.stats().waits,0);
+  await h.s.step({tool:'spire_action',choice:'end1',frame:code(r)});
+  a.equal(h.sent.length,2);a.equal(h.sent[1].option,1);
+});
+test('unverified automatic plays are never attributed to local seat',async()=>{
+  for(const change of [e=>e.seat=1,e=>e.seq=4,e=>e.round=2,e=>e.auto=false]){
+    const h=cascade(),after=h.after;
+    h.after=b=>{after();change(b.fight.settlement.automatic[0]);};
+    await h.s.step(state);const text=await h.s.step(plan3);
+    a.match(text,/记录不全/);a.doesNotMatch(text,/连带打出：锯齿箭矢/);a.equal(h.sent.length,1);
+  }
+});
+test('stop on changed decision dependencies rather than silently accepting a newly buffed target',async()=>{
+  for(const edit of [b=>b.party[1].stats.hp--,b=>b.fight.hand[0].body='换了效果',b=>b.fight.enemies[0].stats.powers=[]]){
+    const h=bench(4,2);h.b.fight.actionScope=true;h.after=edit;
+    const r=await h.s.step(combo(code(await h.s.step(state))));
+    a.match(r,/已停/);a.equal(h.sent.length,1);
+  }
+});
+test('decision brief carries changed values, excludes unchanged allies and preserves full access',async()=>{
+  const h=bench(4,2);h.b.fight.actionScope=true;
+  h.b.relics=[{name:'钢笔尖',amount:8,body:'说明',tips:[]}];
+  const first=await h.s.step({tool:'spire_brief'});
+  a.match(first,/决策简报/);a.match(first,/施加 2 易伤/);a.match(first,/钢笔尖 8/);
+  h.b.fight.hand[0].body='施加 4 易伤。';h.b.party[3].stats.block=7;
+  const r=await h.s.step(state);a.match(r,/\[4\]/);a.match(r,/P4 .*B7/);
+  a.doesNotMatch(r,/P1 储君|钢笔尖|施加 4 易伤/);a.ok(r.length<first.length);
+  h.b.relics[0].amount=9;
+  a.match(await h.s.step(state),/钢笔尖 9/);
+  const full=await h.s.step({...state,full:true});a.match(full,/施加 4 易伤/);a.match(full,/钢笔尖 9/);
+  a.match(await h.s.step({tool:'spire_inspect',name:'测试牌'}),/施加 4 易伤/);
+});
+test('wait:true after a local vote blocks until next decision, no repeated full frames or votes',async()=>{
+  const h=bench(4,2);h.b.fight=null;h.b.screen='Map';
+  h.b.menu={info:[],choices:[{kind:'map',text:'行2列1·?',tips:[]}]};
+  await h.s.step(state);
+  h.onRead=(b,i)=>{if(i===8){b.screen='Event';b.menu={info:['事件'],choices:[{kind:'event',text:'看看',tips:[]}]};}};
+  const r=await h.s.step({tool:'spire_action',choice:'map1',wait:true});
+  a.equal(h.sent.length,1);a.equal(h.s.stats().waits,1);
+  a.match(r,/event1/);a.doesNotMatch(r,/2号位已投/);
+});
+test('waiting on a card does not imply end-turn; unknown never enters decision wait',async()=>{
+  for(const fail of [false,true]){
+    const h=bench(4,2);await h.s.step(state);
+    if(fail)h.play=()=>({v:1,status:'unknown'});
+    const r=await h.s.step({...one,wait:true});
+    a.match(r,fail?/结果未知/:/局面码/);
+    a.equal(h.sent.length,1);a.equal(h.s.stats().waits,0);
+  }
+});
+test('wait_for_decision stops on chat or disconnect without operating',async()=>{
+  for(const lost of [false,true]){
+    const {h,inbox}=party();idle(h);await h.s.step(state);
+    h.onRead=b=>{if(lost)b.status='disconnected';else inbox.lines.push({id:1,seat:1,ai:false,text:'先别动'});};
+    const r=await h.s.step({tool:'wait_for_decision',timeoutMs:1000});
+    a.match(r,lost?/disconnected/:/新队聊.*|先别动/);
+    a.equal(h.s.closed,lost);a.equal(h.sent.length,0);
+  }
+});
+test('terminal report follows only this run and seat, with no ticket at game over',async()=>{
+  for(const other of [false,true]){
+    const h=bench(4,2);h.b.screen='Boss';await h.s.step(state);
+    const rows=h.b.party.map(({seat})=>({seat,damage:20,hpUp:0,blockGiven:0,absorbed:0,buffs:0,debuffs:0,knockdowns:0,
+      overflow:8,peak:28,peakHp:20,peakExtra:8,peakCard:'金斧'}));
+    h.b.recap={battle:h.b.fight.battle,rows,partial:false};h.b.fight=null;h.b.status='outside';
+    if(other){h.b.run='b'.repeat(32);h.b.status='ok';}
+    const r=await h.s.step(state);
+    if(other)a.doesNotMatch(r,/金斧/);else a.match(r,/金斧 28/);
+    a.doesNotMatch(r,/局面码/);a.equal(h.s.closed,true);a.equal(h.sent.length,0);
+  }
+});
+
+
+test('native log promised but no active play marker: movement alone cannot complete a batch',async()=>{
+  const h=cascade(),after=h.after;
+  h.after=b=>{after();b.fight.settlement.finished=66;};
+  await h.s.step(state);const r=await h.s.step(plan3);
+  a.match(r,/结果未知.*未核实该实例/);a.match(r,/主动打出：未核见/);
+  a.match(r,/连带打出：锯齿箭矢/);a.equal(h.sent.length,1);a.equal(h.s.stats().waits,0);
+});
+test('brief shows a counter-only tick and a value returning to a previous number',async()=>{
+  const h=bench(4,2);h.b.fight.actionScope=true;
+  h.b.relics=[{name:'钢笔尖',counter:'PenNib',amount:4,body:'说明',tips:[]}];
+  await h.s.step({tool:'spire_brief'});
+  h.b.relics[0].amount=5;
+  a.match(await h.s.step(state),/钢笔尖 5/);
+  const card=h.b.fight.hand[0];
+  card.body='施加 7 易伤。';a.match(await h.s.step(state),/\[7\]/);
+  card.body='施加 2 易伤。';a.match(await h.s.step(state),/\[2\]/);
+});
+test('second enemy damaged during first attack: re-decide before submitting second',async()=>{
+  const h=bench(4,2),f=h.b.fight;f.actionScope=true;
+  f.enemies[0].position='左';
+  f.enemies.push({...structuredClone(f.enemies[0]),id:2,position:'右'});
+  h.after=b=>b.fight.enemies[1].stats.hp--;
+  const c=combo(code(await h.s.step(state)));c.cards[1].enemy=2;
+  a.match(await h.s.step(c),/后续另一目标/);a.equal(h.sent.length,1);
+});
+
+
+test('four-player output comparison: same 8 returned combat decisions, no actions or omitted changes',async t=>{
+  const sizes={};
+  for(const mode of ['normal','brief']){
+    const h=bench(4,2),f=h.b.fight;f.actionScope=true;
+    f.hand=Array.from({length:5},(_,i)=>({...f.hand[0],instance:i+1,name:'合成牌'+(i+1)}));
+    for(let i=1;i<=4;i++)h.b.menu.choices.push({kind:'use',text:'使用药水1 力量 → '+i+'号位',tips:[]});
+    h.b.relics=[{name:'钢笔尖',counter:'PenNib',amount:1,body:'说明',tips:[]}];
+    let total=0;
+    for(let i=0;i<8;i++){
+      f.round=i+1;f.hand[0].body='施加 '+(i+1)+' 易伤。';h.b.relics[0].amount=i+1;
+      const reply=await h.s.step(mode==='brief'&&i===0?{tool:'spire_brief'}:state);
+      a.match(reply,/局面码/);a.match(reply,new RegExp('钢笔尖 '+(i+1)+'(?![0-9])'));
+      a.ok(reply.includes('施加 '+(i+1)+' 易伤')||reply.includes('['+(i+1)+']'));
+      a.match(reply,/use5/);
+      total+=Buffer.byteLength(reply);
+    }
+    a.equal(h.s.stats().reads,8);a.equal(h.sent.length,0);
+    sizes[mode]=total;
+  }
+  t.diagnostic('synthetic UTF-8 bytes, eight reads: '+JSON.stringify(sizes));
+  a.ok(sizes.brief<sizes.normal);
+});
+test('disconnected or unknown action after a confirmed prefix does not mark the next card as played',async()=>{
+  const h=bench(4,2),f=h.b.fight;
+  f.actionScope=true;f.settlement={serial:0,finished:0,automatic:[],autoIndex:0};
+  h.after=()=>{f.settlement={...f.settlement,serial:1,finished:1};h.play=()=>({v:1,status:'unknown'});};
+  const r=await h.s.step({...combo(code(await h.s.step(state))),wait:true});
+  a.match(r,/结果未知/);a.match(r,/主动打出：测试牌#1｜/);a.match(r,/仅提交或未核实：测试牌#2/);
+  a.equal(h.s.stats().waits,0);a.equal(h.sent.length,2);
+});
+

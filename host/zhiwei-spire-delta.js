@@ -131,7 +131,7 @@ function describe(board,events,id,full) {
     for(const [k,title] of [['relics','遗物'],['potions','药水']]){
       const now=b.items[k];
       const prev=k==='relics'?a.items[k].map((v,i)=>
-        quietCounter(v,now[i])?now[i]:v):a.items[k];
+        !board.decisionBrief&&quietCounter(v,now[i])?now[i]:v):a.items[k];
       const diff=inventory(prev,now);
       if(diff)out.push(title+'：'+diff);
     }
@@ -139,7 +139,7 @@ function describe(board,events,id,full) {
     heading=board.head;
     // On room changes re-anchor combat, not the entire unchanged backpack.
     // Keep a direct witness to the last full inventory, not a chain of rooms.
-    const samePack=!full&&b.items.relics.length&&prior?.run===board.run&&prior.inventoryId&&
+    const samePack=!full&&(!board.decisionBrief||prior?.state.items.relics.every((x,i)=>x.text===b.items.relics[i]?.text))&&b.items.relics.length&&prior?.run===board.run&&prior.inventoryId&&
       events.some(e=>e.id===prior.inventoryId)&&
       b.items.relics.length===prior.state.items.relics.length&&
       b.items.relics.every((x,i)=>prior.state.items.relics[i].name===x.name);

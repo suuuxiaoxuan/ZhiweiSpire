@@ -180,6 +180,7 @@ namespace MegaCrit.Sts2.Core.Entities.Players {
     }
 }
 namespace MegaCrit.Sts2.Core.Entities.Powers {public enum PowerType{Buff,Debuff}}
+namespace MegaCrit.Sts2.Core.Models.Relics { public class PenNib:PowerModel{} }
 namespace MegaCrit.Sts2.Core.Models.Powers {public class KnockdownPower:PowerModel{public int Amount;}}
 namespace MegaCrit.Sts2.Core.ValueProps {public class ValueProp {public bool attack;public bool IsPoweredAttack()=>attack;}}
 namespace MegaCrit.Sts2.Core.Combat.History {
@@ -192,10 +193,12 @@ namespace MegaCrit.Sts2.Core.Combat.History {
 }
 namespace MegaCrit.Sts2.Core.Combat.History.Entries {
     public class CardPlay { public bool IsAutoPlay,IsLastInSeries=true;public CardModel Card;public Player Player;public Creature Target; }
+    public class CardPlayStartedEntry:CombatHistoryEntry {public CardPlay CardPlay;}
     public class CardPlayFinishedEntry:CombatHistoryEntry {public CardPlay CardPlay;}
     public class DamageReceivedEntry:CombatHistoryEntry {
         public MegaCrit.Sts2.Core.ValueProps.ValueProp Props=new();
         public Creature Dealer,Receiver;
+        public CardModel CardSource;public bool WasTargetKilled;
         public DamageReceivedEntry Result=>this;public int BlockedDamage,UnblockedDamage,OverkillDamage;
     }
     public class BlockGainedEntry:CombatHistoryEntry {public int Amount;public CardPlay CardPlay;public Creature Receiver;}

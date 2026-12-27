@@ -22,21 +22,36 @@ internal static partial class Snapshot
                                CardModel[] Hand, Card[] Cards, Foe[] Enemies);
     private sealed record Permit(View View, byte[] Board, long Deadline, object[]? Keys, PlayScope? Scope);
     private sealed record PlayScope(object Run,object Room,object Battle,object Me,int Seat,int Round,int Energy,int Stars,
-        string Locale, Creature[] Party, CardModel[] Hand, Card[] Cards);
-    private static bool Matches(PlayScope a, PlayScope? b,int selected=-1)
+        string Locale, Creature[] Party, CardModel[] Hand, Card[] Cards,
+        string[] Allies, Dictionary<int,string> Opponents, string Counters);
+    // Freeze values as well as object identities: stats on a live actor mutate in place.
+    private static string? Drift(PlayScope a, PlayScope? b,Request r,int selected=-1)
     {
-        if(b==null || !ReferenceEquals(a.Run,b.Run) || !ReferenceEquals(a.Room,b.Room) ||
-            !ReferenceEquals(a.Battle,b.Battle) || !ReferenceEquals(a.Me,b.Me) || a.Seat!=b.Seat ||
-            a.Round!=b.Round || a.Locale!=b.Locale || a.Energy!=b.Energy || a.Stars!=b.Stars ||
-            !SameActors(a.Party,b.Party) || a.Hand.Length!=b.Hand.Length)return false;
+        if(b==null)return "phase";
+        if(!ReferenceEquals(a.Run,b.Run)||!ReferenceEquals(a.Room,b.Room)||!ReferenceEquals(a.Battle,b.Battle))return "battle";
+        if(!ReferenceEquals(a.Me,b.Me)||a.Seat!=b.Seat||!SameActors(a.Party,b.Party))return "seat";
+        if(a.Round!=b.Round||a.Locale!=b.Locale)return "round";
+        if(a.Energy!=b.Energy||a.Stars!=b.Stars)return "resource";
+        if(a.Hand.Length!=b.Hand.Length)return "hand";
         for(int i=0;i<a.Hand.Length;i++){
-            var j=Array.FindIndex(b.Hand,x=>ReferenceEquals(x,a.Hand[i]));
-            if(j<0)return false;
+            int j=Array.FindIndex(b.Hand,x=>ReferenceEquals(x,a.Hand[i]));
+            if(j<0)return "hand";
             var x=a.Cards[i];var y=b.Cards[j];
-            if(x.Instance!=y.Instance || x.Name!=y.Name || x.Type!=y.Type || x.Target!=y.Target ||
-               x.Cost!=y.Cost || x.Star!=y.Star || i==selected && x.ShotArrows!=y.ShotArrows)return false;
+            if(x.Instance!=y.Instance||x.Name!=y.Name||x.Type!=y.Type||x.Target!=y.Target)return "hand";
+            if(x.Cost!=y.Cost||x.Star!=y.Star)return "cost";
+            if((selected<0||selected==i)&&(x.ShotArrows!=y.ShotArrows||x.Body!=y.Body||x.Playable!=y.Playable))return "effect";
         }
-        return true;
+        if(a.Allies[a.Seat-1]!=b.Allies[b.Seat-1]||a.Counters!=b.Counters)return "self";
+        var aim=selected<0?"end":a.Cards[selected].Target;
+        if(aim=="AllAllies"&&!a.Allies.SequenceEqual(b.Allies))return "recipient";
+        if(r.Player>0&&r.Player<=a.Allies.Length&&a.Allies[r.Player-1]!=b.Allies[r.Player-1])return "recipient";
+        if(r.Enemy>0){
+            if(!b.Opponents.ContainsKey(r.Enemy))return "target";
+            if(a.Opponents.GetValueOrDefault(r.Enemy)!=b.Opponents[r.Enemy])return "recipient";
+        }
+        if((aim is "end" or "AllEnemies" or "RandomEnemy") &&
+           (a.Opponents.Count!=b.Opponents.Count||a.Opponents.Any(k=>b.Opponents.GetValueOrDefault(k.Key)!=k.Value)))return "enemies";
+        return null;
     }
     private sealed record Choice(CardModel Card, Creature? Target, string Text);
     private sealed record Pending(Request Request, Permit Permit, ConfirmUi Ui);
@@ -101,7 +116,7 @@ internal static partial class Snapshot
                 ? Array.Empty<byte>() : JsonSerializer.SerializeToUtf8Bytes(board);
             var until = Environment.TickCount64 + 90000;
             if (view != null) latest = new Permit(view, bytes, until, menu?.Keys.ToArray(),menu?.Scope);
-            if (menu?.HasActions == true) options = new MenuPermit(token!, menu.Keys.ToArray(), bytes, until,menu.Scope,menu.Rows.FindIndex(r=>r.Kind=="end")+1);
+            if (menu?.HasActions == true) options = new MenuPermit(token!, menu.Keys.ToArray(), bytes, until,menu.Scope,menu.Rows.FindIndex(r=>r.Kind=="end")+1,menu.EndButton);
         }
         return board;
     }
@@ -118,10 +133,12 @@ internal static partial class Snapshot
         if (Mode != (req.Direct ? PlayMode.Direct : PlayMode.Confirm)) return "stale";
         var old = permit.View;
         var board = Capture(req.Token, out var now, out var menu);
-        if(now==null || old.Token!=req.Token || !ReferenceEquals(old.Battle,now.Battle))return "stale";
+        if(now==null)return req.Mismatch("phase");
+        if(old.Token!=req.Token)return req.Mismatch("token");
+        if(!ReferenceEquals(old.Battle,now.Battle))return req.Mismatch("battle");
         if(req.Card<1 || req.Card>old.Hand.Length)return "invalid";
         if(req.Direct && permit.Scope!=null){
-            if(!Matches(permit.Scope,menu?.Scope,req.Card-1))return "stale";
+            if(Drift(permit.Scope,menu?.Scope,req,req.Card-1) is {} why)return req.Mismatch(why);
         }else if(!SameActors(old.Enemies.Select(e=>e.Entity).ToArray(),now.Enemies.Select(e=>e.Entity).ToArray()) ||
             (permit.Keys!=null && (menu==null || !SameActors(permit.Keys,menu.Keys.ToArray()))) ||
             !ReferenceEquals(old.Me,now.Me) || !SameActors(old.Hand,now.Hand) || !SameActors(old.Party,now.Party) ||
@@ -138,7 +155,7 @@ internal static partial class Snapshot
             case "AnyEnemy":
                 if (req.Enemy <= 0 || req.Player != 0) return "invalid";
                 var foe = now.Enemies.SingleOrDefault(e => e.Id == req.Enemy);
-                if (foe==null && old.Enemies.Any(e=>e.Id==req.Enemy))return "stale";
+                if (foe==null && old.Enemies.Any(e=>e.Id==req.Enemy))return req.Mismatch("target");
                 if (foe == null || !foe.Targetable || foe.Name.Length == 0 ||
                     !old.Enemies.Any(e => e.Id == req.Enemy && e.Targetable && ReferenceEquals(e.Entity, foe.Entity))) return "blocked";
                 target = foe.Entity;
@@ -208,23 +225,28 @@ internal static partial class Snapshot
     private static Request? peerWait;
     private static bool PeerPlaying(Request r)
     {
-        if(!PlayerOn || Mode!=PlayMode.Direct || !r.Direct || r.Option!=0 || r.Say!=null ||
-           latest is not {Scope:{} scope} permit || r.Token!=permit.View.Token ||
-           !r.Active || r.Card<1 || r.Card>scope.Hand.Length)return false;
+        if(!PlayerOn || Mode!=PlayMode.Direct || !r.Direct || r.Say!=null || !r.Active)return false;
+        var scope=r.Option==0 && latest is {Scope:{} cardScope} permit && r.Token==permit.View.Token &&
+            r.Card>=1 && r.Card<=cardScope.Hand.Length ? cardScope :
+            r.Card==0 && r.Option>0 && options is {Scope:{} endScope} op && op.Token==r.Token && op.End==r.Option ? endScope : null;
+        if(scope?.Me is not Player me || scope.Battle is not CombatState battle)return false;
         try{
             var manager=RunManager.Instance;
             var cm=CombatManager.Instance;
-            if(manager.ActionExecutor is not {IsPaused:false,IsRunning:true,
-               CurrentlyRunningAction:MegaCrit.Sts2.Core.GameActions.PlayCardAction action} ||
-               ReferenceEquals(action.Player,permit.View.Me) ||
-               !scope.Party.Any(c=>ReferenceEquals(c,action.Player.Creature)))return false;
+            if(manager.ActionExecutor is not {IsPaused:false,IsRunning:true} executor)return false;
+            // A queue may be between two peer cards for one frame. Only an
+            // already-held request can cross this empty tick, never a fresh one.
+            if(executor.CurrentlyRunningAction is MegaCrit.Sts2.Core.GameActions.PlayCardAction action){
+                if(ReferenceEquals(action.Player,me) ||
+                   !scope.Party.Any(c=>ReferenceEquals(c,action.Player.Creature)))return false;
+            }else if(executor.CurrentlyRunningAction!=null||!ReferenceEquals(peerWait,r))return false;
             var run=manager.DebugOnlyGetState();
             return manager.NetService is {IsConnected:true,IsGameLoading:false} &&
                 run!=null && !run.IsGameOver && ReferenceEquals(run,scope.Run) && ReferenceEquals(run.CurrentRoom,scope.Room) &&
-                ReferenceEquals(cm.DebugOnlyGetState(),scope.Battle) && permit.View.Battle.RoundNumber==scope.Round &&
+                ReferenceEquals(cm.DebugOnlyGetState(),scope.Battle) && battle.RoundNumber==scope.Round &&
                 cm.IsInProgress && !cm.IsPaused && !cm.IsOverOrEnding && !cm.PlayerActionsDisabled &&
-                cm.IsPartOfPlayerTurn(permit.View.Me) && !cm.IsPlayerReadyToEndTurn(permit.View.Me) &&
-                !cm.IsExecutingCardOrPotionEffect(permit.View.Me) &&
+                cm.IsPartOfPlayerTurn(me) && !cm.IsPlayerReadyToEndTurn(me) &&
+                !cm.IsExecutingCardOrPotionEffect(me) &&
                 NTargetManager.Instance?.IsInSelection!=true && NModalContainer.Instance?.OpenModal==null;
         }catch{return false;}
     }
@@ -236,7 +258,7 @@ internal static partial class Snapshot
         var req=peerWait??incoming;
         if(req==null)return;
         if(PeerPlaying(req)){peerWait=req;return;}
-        if(peerWait!=null && !req.Active && latest?.View.Token==req.Token){latest=null;options=null;}
+        if(peerWait!=null && !req.Active && (latest?.View.Token==req.Token||options?.Token==req.Token)){latest=null;options=null;}
         peerWait=null;
         Offer(req);
     }

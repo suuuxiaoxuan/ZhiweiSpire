@@ -18,6 +18,8 @@ internal sealed class ProposalPipe
     internal const string DirectName = "ZhiweiSpire.Direct.v1";
     internal sealed record Request(string Token, int Card, int Enemy, int Player, bool Direct = false, int Option = 0)
     {
+        internal string? Reason {get;private set;}
+        internal string Mismatch(string code){Reason=code;return "stale";}
         internal string? Nick {get;init;}
         internal string? Say {get;init;}
         internal readonly TaskCompletionSource<string> Reply = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -68,7 +70,7 @@ internal sealed class ProposalPipe
             int.Parse(m.Groups[3].Value), int.Parse(m.Groups[4].Value), direct);
     }
 
-    private async Task<string> Receive(NamedPipeServerStream pipe, CancellationToken stop, bool direct)
+    private async Task<string> Receive(NamedPipeServerStream pipe, CancellationToken stop, bool direct, Action<string?> explain)
     {
         using var read = CancellationTokenSource.CreateLinkedTokenSource(stop);
         read.CancelAfter(1500);
@@ -91,7 +93,9 @@ internal sealed class ProposalPipe
         {
             var winner = await Task.WhenAny(req.Reply.Task, closed, Task.Delay(direct ? 2400 : 31000, monitor.Token)).ConfigureAwait(false);
             if (winner != req.Reply.Task) req.Withdraw(winner == closed ? "cancelled" : "expired");
-            return await req.Reply.Task.ConfigureAwait(false);
+            var result=await req.Reply.Task.ConfigureAwait(false);
+            if(result=="stale")explain(req.Reason??"token");
+            return result;
         }
         finally
         {
@@ -110,10 +114,11 @@ internal sealed class ProposalPipe
                 using var pipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1,
                     PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
                 await pipe.WaitForConnectionAsync(stop).ConfigureAwait(false);
-                var status = await Receive(pipe, stop, direct).ConfigureAwait(false);
+                string? reason=null;
+                var status = await Receive(pipe, stop, direct, value=>reason=value).ConfigureAwait(false);
                 using var write = CancellationTokenSource.CreateLinkedTokenSource(stop);
                 write.CancelAfter(900);
-                await pipe.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { v = 1, status }) + "\n"),
+                await pipe.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { v = 1, status, reason }) + "\n"),
                     write.Token).ConfigureAwait(false);
             }
             catch (Exception e) when (e is OperationCanceledException or IOException or UnauthorizedAccessException)

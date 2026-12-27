@@ -186,6 +186,9 @@ namespace MegaCrit.Sts2.Core.Nodes.Cards.Holders {
     public bool HasConnections(string name)=>wired && name==SignalName.Pressed;
     public void _GuiInput(InputEvent input){if(wired && input.IsActionPressed("select")) presses++;}
 }}
+namespace MegaCrit.Sts2.Core.CardSelection {
+    public struct CardSelectorPrefs{ public int MaxSelect,MinSelect; }
+}
 namespace MegaCrit.Sts2.Core.Nodes.Screens.CardSelection {
     public partial class NCardRewardSelectionScreen {
         public NCardHolder GetCardHolder(CardModel c)=>children.OfType<NCardHolder>().FirstOrDefault(x=>x.Model==c);
@@ -198,6 +201,10 @@ namespace MegaCrit.Sts2.Core.Nodes.Screens.CardSelection {
         public override T GetNodeOrNull<T>(string path) => path=="%PreviewContainer"?preview as T:null;
     }
     public class NDeckUpgradeSelectScreen:NCardGridSelectionScreen{
+        private readonly List<CardModel> _selectedCards=new();
+        private MegaCrit.Sts2.Core.CardSelection.CardSelectorPrefs _prefs=new();
+        public void Multi(int max){_prefs.MaxSelect=_prefs.MinSelect=max;}
+        public void Pick(CardModel c){_selectedCards.Add(c);}
         public CanvasItem preview;
         public override T GetNodeOrNull<T>(string path) => path=="%UpgradeSinglePreviewContainer"?preview as T:null;
     }
@@ -418,16 +425,28 @@ public static class PlayerCases {
             Must(withdrawn.Reply.Task.Result=="cancelled"&&hand.Model.plays==1,"played after cancellation");
             var stopped=Delay();me.Energy++;Peer(false);Snapshot.Dispatch(null);
             Must(stopped.Reply.Task.Result=="stale"&&hand.Model.plays==1,"played with changed energy");
+            Must(stopped.Reason=="resource","missing resource rejection");
+            var damaged=Delay();enemy.CurrentHp--;Peer(false);Snapshot.Dispatch(null);
+            Must(damaged.Reply.Task.Result=="stale"&&damaged.Reason=="recipient"&&hand.Model.plays==1,"target HP drift");
+            var peerEnd=Get("end");Peer(true);Snapshot.Dispatch(peerEnd);
+            Must(!peerEnd.Reply.Task.IsCompleted,"premature peer end");
+            other.Creature.Block++;Peer(false);Snapshot.Dispatch(null);
+            Must(peerEnd.Reply.Task.Result=="submitted"&&end.clicks==2,"peer end not released");end.clicks=1;
             var dead=Delay();enemy.IsHittable=false;Peer(false);Snapshot.Dispatch(null);
             Must(dead.Reply.Task.Result!="submitted"&&hand.Model.plays==1,"target lost while waiting");enemy.IsHittable=true;
             var obsolete=Delay();Read();Peer(false);Snapshot.Dispatch(null);
             Must(obsolete.Reply.Task.Result=="stale"&&hand.Model.plays==1,"new read supersedes wait");
+            var pen=new MegaCrit.Sts2.Core.Models.Relics.PenNib{ShowCounter=true,DisplayAmount=8};me.Relics.Add(pen);
             var waiting=Delay();other.Creature.Block++;Snapshot.Dispatch(null);
             Must(!waiting.Reply.Task.IsCompleted,"early submission during peer action");
+            manager.CurrentlyRunningAction=null;Snapshot.Dispatch(null);
+            Must(!waiting.Reply.Task.IsCompleted,"queue gap discarded original held request");
             Peer(false);Snapshot.Dispatch(null);Snapshot.Dispatch(null);
             Must(waiting.Reply.Task.Result=="submitted"&&hand.Model.plays==2,"peer animation must release once");
             CardPlay Finish(Player player,bool auto=false,bool last=true)=>new(){Player=player,Card=hand.Model,
                 Target=enemy,IsAutoPlay=auto,IsLastInSeries=last};
+            pen.DisplayAmount=9;
+            history.Add(new CardPlayStartedEntry{CardPlay=Finish(me)});
             history.Add(new CardPlayFinishedEntry{CardPlay=Finish(other)});
             history.Add(new CardPlayFinishedEntry{CardPlay=Finish(me,true)});
             history.Add(new CardPlayFinishedEntry{CardPlay=Finish(me,false,false)});
@@ -448,7 +467,9 @@ public static class PlayerCases {
             var knock=new MegaCrit.Sts2.Core.Models.Powers.KnockdownPower{Owner=enemy,Applier=other.Creature,Amount=3,Type=PowerType.Debuff};
             history.Add(new PowerReceivedEntry{Amount=3,Applier=other.Creature,Power=knock});
             enemy.Powers.Add(knock);
-            history.Add(new DamageReceivedEntry{Dealer=me.Creature,Receiver=enemy,UnblockedDamage=15,OverkillDamage=10,Props={attack=true}});
+            history.Add(new CardPlayStartedEntry{CardPlay=Finish(other)});
+            history.Add(new CardPlayStartedEntry{CardPlay=Finish(me)});
+            history.Add(new DamageReceivedEntry{WasTargetKilled=true,CardSource=hand.Model,Dealer=me.Creature,Receiver=enemy,UnblockedDamage=15,OverkillDamage=10,Props={attack=true}});
             history.Add(new DamageReceivedEntry{Dealer=me.Creature,Receiver=enemy,UnblockedDamage=5});
             history.Add(new DamageReceivedEntry{Dealer=other.Creature,Receiver=enemy,UnblockedDamage=4,Props={attack=true}});
             enemy.Powers.Remove(knock);
@@ -484,6 +505,11 @@ public static class PlayerCases {
         Must(Send(Get("discard"))=="submitted"&&jar.drops==0&&jar.locks==1,"not visual-only discard");
         Must(manager.discards.Single() is {Slot:1,Combat:true} action && action.Owner==me,"queue local slot");
         var deck=Snapshot.ReadDeck();game.Holders.Clear();cm.End(run.CurrentRoom);
+        run.IsGameOver=true;
+        var terminal=Read();
+        Must(terminal.GetProperty("status").GetString()=="outside"&&terminal.TryGetProperty("recap",out _)&&
+            !terminal.TryGetProperty("menu",out _),"terminal report must not grant a new turn");
+        run.IsGameOver=false;
         var recap=Read().GetProperty("recap");
         var rows=recap.GetProperty("rows");
         Must(rows[0].GetProperty("knockdowns").GetInt32()==1&&rows[0].GetProperty("buffs").GetInt32()==1&&
@@ -610,6 +636,23 @@ public static class PlayerCases {
         var accept=new NConfirmButton{parent=layer};layer.children.Add(new NCardHolder{parent=layer});layer.children.Add(accept);
         Must(Index(Menu(),"select")==0&&Index(Menu(),"confirm",2)==0,"no duplicate preview choices");
         Use("confirm",accept);
+        var upgrade=new NDeckUpgradeSelectScreen();upgrade.Multi(2);Top(upgrade,true);
+        var same1=new NCardHolder();var same2=new NCardHolder();
+        upgrade.children.AddRange(new Node[]{same1,same2});
+        var gridBefore=Read();
+        var oldPick=Get("select");upgrade.Pick(same1.Model);
+        Must(Send(oldPick)=="stale","selection changed under ticket");
+        var gridOne=Read();
+        Must(Index(Menu(),"select",2)==0,"selected card must not toggle off");
+        var sameScreen=Get("select");
+        other.Creature.CurrentHp++;
+        Must(Send(sameScreen)=="submitted"&&same2.presses==1,"unrelated live recovery changed local grid");
+        upgrade.Pick(same2.Model);
+        upgrade.preview=new CanvasItem{parent=upgrade};upgrade.children.Add(upgrade.preview);
+        var ok2=new NConfirmButton{parent=upgrade.preview};upgrade.preview.children.Add(ok2);
+        var gridTwo=Read();
+        Must(Index(Menu(),"select")==0&&Index(Menu(),"confirm")==1,"confirm is distinct");
+        Use("confirm",ok2);
         var multi=new NDeckCardSelectScreen();Top(multi,true);
         var panel=multi.preview=new CanvasItem{parent=multi,visible=false};
         var under=new NConfirmButton();var cancel=new NBackButton{parent=panel};
@@ -743,7 +786,7 @@ public static class PlayerCases {
         Must(Menu().GetProperty("choices").GetArrayLength()==0,"unknown overlay");
         Snapshot.PlayerOn=false;
         return JsonSerializer.Serialize(new {ready,pots,deck,route,loot,picks,transformBefore,transformAfter,shop,story,
-            sphereBig,sphereSmall,sphereNext,sphereDone,noArrow,proof,recap},Json);
+            sphereBig,sphereSmall,sphereNext,sphereDone,noArrow,proof,recap,terminal,gridBefore,gridOne,gridTwo},Json);
     }
 }
 }

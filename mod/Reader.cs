@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -290,7 +291,20 @@ internal static partial class Snapshot
         if (run.IsGameOver && run.CurrentRoom is CombatRoom &&
             CombatManager.Instance is { IsInProgress:true, IsOverOrEnding:false })
             return FramePipe.Stop("transition");
-        if (run.IsGameOver || NRun.Instance == null){DropFacts();return FramePipe.Stop("outside");}
+        if (run.IsGameOver || NRun.Instance == null){
+            // End-of-run is never a playable frame. Release a final report only
+            // with an ended encounter, matching roster, local seat and session.
+            if(run.IsGameOver && !deckOnly && PlayerOn && Mode==PlayMode.Direct &&
+               previousBattle is {} last && last.Room.TryGetTarget(out var final) &&
+               ReferenceEquals(run.CurrentRoom,final) && LocalContext.GetMe(run) is {} actor &&
+               LocalContext.IsMe(actor) && run.Players.Count(p=>LocalContext.IsMe(p))==1 &&
+               run.Players.ElementAtOrDefault(last.Seat-1)==actor &&
+               (net.Type==NetGameType.Singleplayer || actor.NetId==net.NetId) && Recap(run,last.Seat) is {} report)
+                return new {v=1,status="outside",run=last.Run,seat=last.Seat,locale=LocManager.Instance.Language,
+                    party=run.Players.Select(p=>new {name=Format(()=>p.Character.Title.GetFormattedText())}).ToArray(),recap=report};
+            if(!run.IsGameOver || observing==null)DropFacts();
+            return FramePipe.Stop("outside");
+        }
         // Rebind on every read, including a resumed run. Never default to seat 1.
         var me = LocalContext.GetMe(run);
         if (me == null || !LocalContext.IsMe(me) || run.Players.Count(p => LocalContext.IsMe(p)) != 1 ||
@@ -313,6 +327,7 @@ internal static partial class Snapshot
         if (PlayerOn && Mode == PlayMode.Direct && token != null)
             menu = NewMenu(run, me, room, overlay, map);
         object? fight = null;
+        object[]? combatStats=null;
         if (!map && overlay == null && room is CombatRoom encounter && cm.IsInProgress)
         {
             var board = NCombatRoom.Instance;
@@ -358,9 +373,6 @@ internal static partial class Snapshot
                 Ready(manager, cm, me, hand.InCardPlay))
                 view = new View(token, battle, me, run.Players.Select(p => p.Creature).ToArray(),
                     refs.ToArray(), cards.ToArray(), visible);
-            if(menu!=null && playing && !selecting && !partial && !menu.StopPlay && Ready(manager,cm,me,hand.InCardPlay))
-                menu.Scope = new PlayScope(run,room,battle,me,seat,battle.RoundNumber,local.Energy,local.Stars,
-                    LocManager.Instance.Language,run.Players.Select(p=>p.Creature).ToArray(),refs.ToArray(),cards.ToArray());
             object? osty=null;
             try{
                 var pet=local.GetPet<MegaCrit.Sts2.Core.Models.Monsters.Osty>();
@@ -368,8 +380,17 @@ internal static partial class Snapshot
                    Shown(node) && ReferenceEquals(node.Entity,pet))
                     osty=Stats(pet,true,EnemyHpShown(node));
             }catch{ /* Pet not rendered yet. */ }
+            var orbs=Orbs(me,board);
+            combatStats=run.Players.Select(p=>Stats(p.Creature,true,true)).ToArray();
+            if(menu!=null && playing && !selecting && !partial && !menu.StopPlay && Ready(manager,cm,me,hand.InCardPlay))
+                menu.Scope = new PlayScope(run,room,battle,me,seat,battle.RoundNumber,local.Energy,local.Stars,
+                    LocManager.Instance.Language,run.Players.Select(p=>p.Creature).ToArray(),refs.ToArray(),cards.ToArray(),
+                    combatStats.Select(s=>JsonSerializer.Serialize(s)).ToArray(),
+                    foes.ToDictionary(f=>f.id,f=>JsonSerializer.Serialize(new {f.stats,f.targetable,f.intents})),
+                    JsonSerializer.Serialize(new {orbs,osty,local.MaxEnergy,menu.Arrows,
+                        counters=me.Relics.Where(r=>r.ShowCounter).Select(r=>r.DisplayAmount).ToArray()}));
             var settlement=menu!=null?Follow(cm,run,encounter,me,roster,visible):null;
-            fight = new { osty, orbs=Orbs(me,board), settlement,
+            fight = new { osty, orbs, settlement,
                 actionScope = menu?.Scope != null, battle = roster.Id, ticket = view?.Token,
                 proposals = Mode == PlayMode.Confirm, direct = Mode == PlayMode.Direct,
                 round = battle.RoundNumber, side = battle.CurrentSide.ToString(),
@@ -395,7 +416,7 @@ internal static partial class Snapshot
             menu = menu?.Export(token), recap=menu!=null&&fight==null?Recap(run,seat):null,
             party = run.Players.Select((p, index) => new {
                 seat = index + 1, name = Format(() => p.Character.Title.GetFormattedText()),
-                stats = Stats(p.Creature, fight != null, true)
+                stats = combatStats?[index]??Stats(p.Creature,false,true)
             }).ToArray(),
             relics = me.Relics.Select(r => new {
                 Name=Format(() => r.Title.GetFormattedText()), Amount=r.ShowCounter ? r.DisplayAmount : (int?)null,

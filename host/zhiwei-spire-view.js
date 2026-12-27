@@ -189,6 +189,19 @@ function project(frame,player=false) {
     const m=frame.menu;
     const lines=list(m.info,256).map(s=>clean(s,1600)).filter(Boolean);
     const choices=list(m.choices,256);
+    if(m.grid!=null){
+      const g=m.grid,ids=new Set();
+      check(typeof g.page==='string'&&/^[a-f0-9]{32}$/.test(g.page)&&typeof g.preview==='boolean');
+      n(g.max,2,256);n(g.min,0,g.max);
+      for(const x of list(g.selected,g.max)){
+        n(x.instance,1,2147483647);check(!ids.has(x.instance)&&clean(x.name,96)===x.name&&!!x.name);
+        ids.add(x.instance);
+      }
+      for(const x of choices)if(x.kind==='select'){
+        n(x.pickId,1,999);
+        check(!g.preview&&!ids.has(x.pickId));ids.add(x.pickId);
+      }
+    }else check(!choices.some(x=>x.pickId!=null));
     const sphere=sphereState(frame),cells=new Set();
     check(choices.length?typeof m.ticket==='string'&&/^[a-f0-9]{32}$/.test(m.ticket):m.ticket===null);
     if(fight?.ticket && m.ticket)check(fight.ticket===m.ticket);
@@ -197,7 +210,10 @@ function project(frame,player=false) {
       const text=clean(row.text,1600);
       check(text.length>0&&!text.endsWith('…〔截短〕'));
       const cell=sphere?.left && row.kind==='event' && sphereNumber(text);
-      const code=cell?'cell'+cell:row.kind+(codes.length+1);
+      // A repeated select1 must never toggle that
+      // card or silently choose the next copy after the list shrinks.
+      const code=cell?'cell'+cell:row.kind+(row.pickId??codes.length+1);
+      check(!codes.includes(code));
       codes.push(code);
       labels.push(text);
       if(cell){check(!cells.has(cell));cells.add(cell);}
