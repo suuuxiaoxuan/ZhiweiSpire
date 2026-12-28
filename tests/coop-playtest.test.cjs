@@ -562,3 +562,239 @@ test('disconnected or unknown action after a confirmed prefix does not mark the 
   a.equal(h.s.stats().waits,0);a.equal(h.sent.length,2);
 });
 
+function nativePair(){
+  const h=bench(4,2),f=h.b.fight;
+  f.actionScope=true;f.settlement={attempt:0,serial:0,finished:0,automatic:[],autoIndex:0,external:0};
+  h.after=()=>{
+    const n=h.sent.length;
+    Object.assign(f.settlement,{attempt:n,serial:n,finished:n,isolated:true,buffs:[]});
+  };
+  return h;
+}
+test('an isolated own buff may continue, not unexplained changes, peer effects or rewritten cards',async()=>{
+  for(const edit of ['own','peer','rewritten','larger','unmatched','block','orb','peerBlock','peerOrb','unclear','onlyLayout']){
+    const h=nativePair(),f=h.b.fight,after=h.after;
+    f.orbs={capacity:3,right:1,slots:[{name:'雷',passive:3,evoke:8}]};
+    h.after=()=>{
+      after();
+      if(h.sent.length>1)return;
+      const me=h.b.party[1].stats;
+      if(edit.startsWith('peer')||edit==='onlyLayout')f.settlement.external++;
+      if(edit==='unclear')delete f.settlement.isolated;
+      if(edit==='block'||edit==='peerBlock'||edit==='unclear')me.block+=5;
+      else if(edit==='orb'||edit==='peerOrb')f.orbs.slots.push({name:'冰',passive:2,evoke:5});
+      else if(edit==='onlyLayout')f.orbs.right=null;
+      else{
+        me.powers=[{name:'集中',amount:edit==='larger'?3:2,body:'测试',tips:[]}];
+        if(edit!=='unmatched')f.settlement.buffs=[{name:'集中',amount:2}];
+        if(edit==='rewritten')f.hand[0].body='效果改变';
+      }
+    };
+    const r=await h.s.step({...combo(code(await h.s.step(state))),endTurn:false});
+    const ok=['own','orb','block','onlyLayout'].includes(edit);
+    a.equal(h.sent.length,ok?2:1,edit+r);a.equal(/已停/.test(r),!ok,edit);
+    a.ok(h.sent.every(p=>p.card===1));
+  }
+});
+
+test('choice handoff keeps the original request, stops combo and end, awaits explicit player choice',async()=>{
+  for(const inline of [false,true]){
+    const h=nativePair(),f=h.b.fight,b=h.b;
+    f.hand[0].name='全息影像';
+    h.after=()=>{
+      const followUp={battle:f.battle,round:f.round,instance:1,attempt:1,serial:0,autoIndex:0};
+      if(inline)Object.assign(f,{phase:'Select',ready:false,actionScope:false});
+      else {b.fight=null;b.screen='Overlay';}
+      b.menu={info:['选一张'],choices:[{kind:'select',text:'回收牌',tips:[]}],followUp};
+    };
+    const frame=code(await h.s.step(state));
+    const r=await h.s.step({...combo(frame),wait:true});
+    a.match(r,/^〔#2〕〔已进入后续选择〕.*等待玩家决策/);
+    a.match(r,/尚未主动提交：测试牌#2/);a.match(r,/select1 · 回收牌/);
+    a.doesNotMatch(r,/结果未知|原牌已结算|已提交结束/);
+    a.equal(h.sent.length,1);a.equal(h.s.stats().waits,0);
+    a.equal(h.s.stats().followUps,1);a.equal(h.s.stats().unknown,0);
+    h.click=()=>{
+      b.fight=f;b.screen='Monster';
+      Object.assign(f,{phase:'Play',ready:true,actionScope:true});
+      Object.assign(f.settlement,{attempt:1,serial:1,finished:1});
+      b.menu={info:[],choices:[{kind:'end',text:'结束本机回合',tips:[]}]};
+      return submitted;
+    };
+    const picked=await h.s.step({tool:'spire_action',choice:'select1',frame:code(r)});
+    a.match(picked,/〔#2 原牌已结算〕/);
+    a.doesNotMatch(await h.s.step(state),/原牌已结算/);
+    a.equal(h.sent.length,2);a.equal(h.sent[1].option,1);
+  }
+});
+test('same-looking selection is not a handoff across a gap, mismatched instance, battle, serial or round',async()=>{
+  for(const bad of ['missing','round','serial','battle','instance','attempt','autoIndex','floor','gap']){
+    const h=nativePair(),b=h.b,f=b.fight;
+    h.after=()=>{
+      const p={battle:f.battle,round:f.round,instance:1,attempt:1,serial:0,autoIndex:0};
+      if(bad==='floor')b.floor++;
+      else if(bad==='gap')h.onRead=(b,i)=>{b.status=i===1?'timeout':'ok';};
+      else p[bad]=bad==='battle'?'a'.repeat(32):9;
+      b.menu={info:[],choices:[{kind:'select',text:'选牌',tips:[]}],followUp:bad==='missing'?null:p};
+      b.screen='Overlay';b.fight=null;
+    };
+    await h.s.step(state);const r=await h.s.step({...one,wait:true});
+    a.match(r,/结果未知/,bad);a.doesNotMatch(r,/已进入后续选择/);a.equal(h.sent.length,1);a.equal(h.s.stats().waits,0);
+  }
+});
+test('request numbers are allocated before dispatch, including busy, refused and concurrent chat responses',async()=>{
+  const {h}=party();
+  let done;h.play=()=>new Promise(r=>done=r);
+  a.match(await h.s.step(state),/^〔#1〕/);
+  const delayed=h.s.step({...one,requestId:'defect-2'});
+  a.match(await h.s.step({tool:'spire_say',text:'等一下',requestId:7}),/^〔#3:7〕队聊已提交/);
+  a.match(await h.s.step(state),/^〔#4〕.*不排队/);
+  a.match(await h.s.step({...one,requestId:'x\nY'}),/^〔#5〕requestId/);
+  done({v:1,status:'stale',reason:'orbs'});
+  a.match(await delayed,/^〔#2:defect-2〕〔未提交〕.*充能球/);
+  a.equal(h.s.metrics()[0].request,2);a.equal(h.s.stats().receiptRequest,2);
+  a.equal(h.s.stats().requests,5);a.equal(h.sent.length,1);
+});
+test('a late receipt for a different attempt cannot complete a pending choice for the same card',async()=>{
+  const h=nativePair(),b=h.b,f=b.fight;await h.s.step(state);
+  h.after=()=>{
+    b.menu={info:[],choices:[{kind:'select',text:'选牌',tips:[]}],
+      followUp:{battle:f.battle,round:1,instance:1,attempt:1,serial:0,autoIndex:0}};
+    b.screen='Overlay';b.fight=null;
+  };
+  a.match(await h.s.step(one),/已进入后续选择/);
+  b.fight=f;b.screen='Monster';b.menu={info:[],choices:[{kind:'end',text:'结束',tips:[]}]};
+  Object.assign(f.settlement,{serial:1,finished:1,attempt:2});
+  const r=await h.s.step(state);
+  a.match(r,/原牌最终结果未核实/);a.doesNotMatch(r,/原牌已结算/);a.equal(h.sent.length,1);
+});
+test('wait for ready stays on the current turn, polls internally and exposes just the final ticket',async()=>{
+  for(const cmd of [{tool:'wait_for_ready'},{tool:'spire_wait_ready'},{...state,waitReady:true}]){
+    const h=bench();h.b.fight.actionScope=true;
+    const old=code(await h.s.step(state));
+    h.onRead=(b,i)=>{b.fight.ready=i>=3;b.menu.choices=i<3?[]:[{kind:'end',text:'结束',tips:[]}];};
+    const r=await h.s.step({...cmd,timeoutMs:2000});
+    a.match(r,/操作就绪 · 出牌/);a.notEqual(code(r),old);a.equal(h.sent.length,0);
+    a.equal(h.s.stats().waitReads,4);
+    a.match(await h.s.step({...one,frame:old}),/未提交/);a.equal(h.sent.length,0);
+  }
+});
+test('wait for ready never plays through a turn, selection change, timeout, chat or disconnect',async()=>{
+  for(const what of ['round','enemy','selection','timeout','chat','disconnect']){
+    const {h,inbox}=party();await h.s.step(state);
+    h.b.fight.ready=false;h.b.menu.choices=[];
+    if(what==='round')h.b.fight.round++;
+    if(what==='enemy')h.b.fight.side='Enemy';
+    if(what==='selection'){h.b.screen='Overlay';h.b.fight=null;}
+    if(what==='chat')inbox.lines.push({id:1,seat:1,ai:false,text:'等我'});
+    if(what==='disconnect')h.b.status='disconnected';
+    const r=await h.s.step({tool:'wait_for_ready',timeoutMs:300});
+    a.match(r,({round:/回合已变/,selection:/页面或回合/,enemy:/不在本机/,timeout:/等候到时/,chat:/新队聊/,disconnect:/disconnected/})[what]);
+    a.doesNotMatch(r,/操作就绪/);a.equal(h.sent.length,0);
+  }
+});
+test('boss without visible foes: label only an actionable setup window and never auto-end it',async()=>{
+  for(const mode of [{full:true},{mini:true},{brief:true},{delta:true}]){
+    const h=bench(),f=h.b.fight;
+    h.b.screen='Boss';f.actionScope=true;f.enemies=[];f.hand[0].target='Self';
+    a.match(await h.s.step({...state,...mode}),/暂无可见敌人.*布置.*充能球/);
+    const r=await h.s.step({tool:'spire_play',card:1,endTurn:true});
+    a.match(r,/无可见敌人.*未提交结束回合/);a.equal(h.sent.length,1);
+    f.ready=false;f.hand[0].target='Self';
+    a.doesNotMatch(await h.s.step({...state,full:true}),/可用合法/);
+  }
+});
+
+test('explicit setup cards only chain inside an uninterrupted empty-board window',async()=>{
+  for(const change of ['none','return','enter','external','requiresFoe']){
+    const h=nativePair(),f=h.b.fight,foes=f.enemies,after=h.after;
+    h.b.screen='Boss';f.enemies=change==='enter'?foes:[];
+    f.hand[0].target='Self';f.hand[1].target=change==='requiresFoe'?'AllEnemies':'None';
+    h.after=()=>{
+      after();
+      if(change==='return')f.enemies=foes;
+      if(change==='enter')f.enemies=[];
+      if(change==='external')f.settlement.isolated=false;
+    };
+    await h.s.step(state);
+    const r=await h.s.step({tool:'spire_sequence',cards:[{card:1},{card:2}],endTurn:true});
+    a.equal(h.sent.length,change==='none'?2:1,change+r);
+    a.ok(h.sent.every(x=>x.card===1));a.match(r,/未提交结束回合/);
+    if(change==='return')a.match(r,/敌人重新出现/);
+  }
+});
+
+function deltaPacket(response){
+  const line=response.split('\n').find(x=>x.startsWith('Δ'));
+  a.ok(line,response);return JSON.parse(line.slice(1));
+}
+test('structured state uses card identity, orb positions, intent and known field changes only',async()=>{
+  const h=nativePair(),f=h.b.fight;
+  f.orbs={capacity:2,right:1,slots:[{name:'雷',evoke:8,passive:3,private:'excluded'}]};
+  f.hand[0].secret='excluded';f.enemies[0].intents[0].debug='excluded';
+  const first=await h.s.step({tool:'spire_delta'}),b=deltaPacket(first);
+  a.equal(b.base,null);a.equal(b.rev,1);a.equal(b.set.intent['敌1'],'攻击 6');
+  a.deepEqual(b.set.hand.order,[1,2]);a.equal(b.set.orbs.slots[1].evoke,8);
+  a.doesNotMatch(first,/excluded|[a-f0-9]{32}/);
+  const still=deltaPacket(await h.s.step(state));a.deepEqual(still,{base:1,rev:1,set:{}});
+  f.hand.reverse();f.hand[0].body='获得 8 点格挡。';f.hand[1].cost='0';f.hand[1].playable=false;
+  f.orbs.slots.push({name:'冰',passive:2,evoke:5});f.orbs.right=2;
+  f.enemies[0].intents[0].label='11×3';
+  const change=deltaPacket(await h.s.step(state));a.equal(change.base,1);a.equal(change.rev,3);
+  a.deepEqual(change.set.hand.order,[2,1]);
+  a.deepEqual(change.set.hand.byId[1],{cost:'0',playable:false});
+  a.match(change.set.hand.byId[2].text,/获得 8/);a.equal(change.set.orbs.slots[1],undefined);
+  a.equal(change.set.orbs.evicts,1);a.equal(change.set.orbs.slots[2].name,'冰');
+  a.deepEqual(change.set.intent,{'敌1':'攻击 11×3'});a.equal(change.set.actors,undefined);
+  f.hand.shift();f.enemies=[];f.orbs.slots.pop();f.orbs.right=null;
+  const gone=deltaPacket(await h.s.step(state));
+  a.equal(gone.base,3);a.equal(gone.set.hand.byId[2],null);a.equal(gone.set.orbs.slots[2],null);
+  a.equal(gone.set.orbs.right,null);a.equal(gone.set.intent['敌1'],null);a.equal(gone.set.actors['敌1'],null);
+  a.equal(h.sent.length,0);
+});
+test('structured anchors reset on full, gaps, partial hands and new battles; fail to text for unknown ids',async()=>{
+  const h=nativePair(),f=h.b.fight;
+  await h.s.step({tool:'spire_delta'});
+  a.doesNotMatch(await h.s.step({...state,full:true}),/Δ/);
+  a.equal(deltaPacket(await h.s.step(state)).base,null);
+  f.partial=true;
+  a.doesNotMatch(await h.s.step(state),/Δ/);
+  f.partial=false;
+  a.equal(deltaPacket(await h.s.step(state)).base,null);
+  h.b.status='timeout';a.doesNotMatch(await h.s.step(state),/Δ/);h.b.status='ok';
+  a.equal(deltaPacket(await h.s.step(state)).base,null);
+  f.battle='1'.repeat(32);a.equal(deltaPacket(await h.s.step(state)).base,null);
+  delete f.hand[0].instance;a.doesNotMatch(await h.s.step(state),/Δ/);
+  a.doesNotMatch(await h.s.step({...state,delta:false}),/Δ/);
+});
+test('a long manual session cannot resume a stale delta after a read gap',async()=>{
+  const h=nativePair();
+  await h.s.step({tool:'spire_delta'});
+  for(let i=0;i<194;i++)await h.s.step(state);
+  h.b.status='timeout';await h.s.step(state);h.b.status='ok';
+  a.equal(deltaPacket(await h.s.step(state)).base,null);
+});
+test('same eight four-player reads: structured deltas keep all changes, measure actual output bytes',async t=>{
+  const sizes={};
+  for(const mode of ['brief','delta']){
+    const h=nativePair(),f=h.b.fight;
+    f.hand=Array.from({length:5},(_,i)=>({...f.hand[0],instance:i+1,name:'合成牌'+(i+1)}));
+    for(let i=1;i<=4;i++)h.b.menu.choices.push({kind:'use',text:'使用药水1 力量 → '+i+'号位',tips:[]});
+    h.b.relics=[{name:'钢笔尖',counter:'PenNib',amount:1,body:'说明',tips:[]}];
+    for(let i=0;i<8;i++){
+      f.round=i+1;f.hand[0].body='施加 '+(i+1)+' 易伤。';h.b.relics[0].amount=i+1;
+      const r=await h.s.step(i===0?{...state,[mode]:true}:state);
+      a.match(r,/局面码/);a.ok(r.includes('钢笔尖 '+(i+1)));
+      if(mode==='delta'){
+        const change=deltaPacket(r);
+        a.equal(change.base,i||null);a.equal(change.set.round,i+1);
+        a.ok(change.set.hand.byId[1].text.includes('施加 '+(i+1)+' 易伤'));
+        if(!i)a.match(change.set.controls.join(' '),/use5/);
+      }
+    }
+    a.equal(h.s.stats().reads,8);a.equal(h.sent.length,0);
+    sizes[mode]=h.s.stats().outputBytes;
+  }
+  t.diagnostic('structured vs brief UTF-8 bytes incl anchor: '+JSON.stringify(sizes));
+});
+

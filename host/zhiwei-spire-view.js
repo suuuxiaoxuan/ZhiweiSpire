@@ -142,6 +142,8 @@ function project(frame,player=false) {
   if (fight!==null) {
     check(['Monster','Boss','Elite'].includes(frame.screen));
     state.orbs=require('./decisions').orbText(fight.orbs);
+    state.orbQueue=require('./decisions').orbState(fight.orbs);
+    state.ready=fight.ready===true&&!fight.partial&&fight.phase==='Play'&&fight.side==='Player'&&fight.ended===false;
     if(state.orbs)section.set('orbs',state.orbs);
     if(fight.osty)section.set('osty',actor('召唤物','奥斯提',fight.osty));
     state.round=n(fight.round,0);
@@ -176,6 +178,11 @@ function project(frame,player=false) {
     check(new Set(idsInHand).size===idsInHand.length);
     const text='手牌'+(fight.partial?'（仅已显示部分）':'')+'：'+(cards.length?'\n'+cards.map(c=>c.line).join('\n'):fight.partial?'未核见':'空');
     state.hand={cards,text,partial:fight.partial,identified:idsInHand.length===cards.length};
+    if(!foes.length && fight.side==='Player' && fight.phase==='Play' && fight.ready===true &&
+        fight.ended===false && !fight.partial && fight.ticket && cards.some(c=>c.playable===true&&(!c.target||c.target==='自己'))){
+      state.setup='暂无可见敌人，仍可出牌：可用合法的无目标/自身牌布置能力或充能球；不代表战斗结束。';
+      section.set('enemies',state.setup);
+    }
     section.set('hand',text);
   } else if (frame.screen==='Reward') {
     const choices=list(frame.offers,32).map(card);
@@ -201,6 +208,10 @@ function project(frame,player=false) {
         n(x.pickId,1,999);
         check(!g.preview&&!ids.has(x.pickId));ids.add(x.pickId);
       }
+      state.selection='已选 '+g.selected.length+'/'+g.max+
+        (g.selected.length?'：'+g.selected.map(x=>x.name+'#'+x.instance).join('、'):'')+
+        (g.preview?'；预览待确认':choices.some(c=>c.kind==='confirm')?'；可确认，尚未确认':'');
+      if(!lines.some(x=>x.startsWith('已选 ')))lines.push(state.selection);
     }else check(!choices.some(x=>x.pickId!=null));
     const sphere=sphereState(frame),cells=new Set();
     check(choices.length?typeof m.ticket==='string'&&/^[a-f0-9]{32}$/.test(m.ticket):m.ticket===null);
@@ -236,7 +247,7 @@ function project(frame,player=false) {
   const names=rows=>rows.map(x=>x.text).join('、')||'无';
   section.set('items','金币 '+inventory.gold+'｜遗物 '+names(inventory.relics)+'｜药水 '+names(inventory.potions));
   // A new round is a delta, a new combat or seat isn't.
-  const key=[run,act,floor,frame.screen,fight?.battle??'-',frame.party.length].join('/');
+  const key=[run,act,floor,frame.screen,fight?.battle??'-',frame.party.length,player?frame.menu?.grid?.page:''].join('/');
   for(const t of glossary.values())if(activePowers.has(t.name)&&/\d/u.test(t.body))t.contextual=true;
   return {run,seat:frame.seat,floor,key,head:head.join('｜'),section,glossary,details,state,codes,labels,
     act,mapOpen:player&&frame.screen==='Map',atlas:player&&frame.screen==='Map'?frame.menu?.atlas:null};

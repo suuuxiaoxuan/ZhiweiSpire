@@ -63,6 +63,10 @@ internal static partial class Snapshot
         // evidence that preceding cards caused the kill or boosted its value.
         private void Started(CardPlayStartedEntry entry){
             var p=entry.CardPlay;
+            if(pending is {} local && !p.IsAutoPlay && ReferenceEquals(p.Player,Me) &&
+               ReferenceEquals(p.Card,local.Card) && ReferenceEquals(p.Target,local.Target) &&
+               requestRound==Battle.RoundNumber)started=true;
+            else Disturb();
             int seat=Array.FindIndex(party,c=>ReferenceEquals(c,p.Player.Creature))+1;
             if(seat<=0)return;
             Keep(recent,new Played(++playIndex,Battle.RoundNumber,seat,Title(p.Card),p.IsAutoPlay,
@@ -88,6 +92,35 @@ internal static partial class Snapshot
         }
         private bool partial,closed;
         private Choice? pending;
+        // Per-active-play evidence, not an inference from a changing screen.
+        // A peer/autoplay touching the same window invalidates attribution,
+        // not a plan whose remaining decisions are unaffected.
+        private Choice? origin;
+        private bool started,clean,choosing;
+        private int attempt;
+        private int requestRound,external,initialBlock,blockCredit;
+        private long completedAt;
+        private readonly HashSet<OrbModel> additions=new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<string,int> buffs=new();
+        private void Disturb(){++external;clean=false;}
+        private bool Isolated => clean && started && requestRound==Battle.RoundNumber && SameParty();
+        internal int LocalReceipt=>Isolated && pending==null && finished==number?serial:0;
+        // Credit is only usable by the very next command, during the
+        // current animation tail, not an unrelated action much later.
+        internal int LateReceipt=>Environment.TickCount64-completedAt<=1500?LocalReceipt:0;
+        internal bool BlockMatches(int before,int after) =>
+            before>=initialBlock && after>before && after<=initialBlock+blockCredit;
+        internal bool Added(OrbModel orb)=>additions.Contains(orb);
+        internal object? SelectionProof(CombatRoom active){
+            if(!ReferenceEquals(room,active) || closed || !SameParty())return null;
+            Update();
+            if(!started || pending==null || requestRound!=Battle.RoundNumber ||
+               (!choosing && Environment.TickCount64-sentAt>12000))return null;
+            // A player can spend much longer than the animation deadline
+            // choosing. The same choice must not go stale for taking time.
+            choosing=true;
+            return new {battle=id,round=requestRound,instance=number,attempt,serial,autoIndex};
+        }
         private int number,serial,finished;
         private long sentAt;
         internal BattleFacts(CombatManager cm,RunState run,CombatRoom encounter,Player me,Roster roster){
@@ -154,12 +187,13 @@ internal static partial class Snapshot
                 case CardPlayStartedEntry start:Started(start);break;
                 case CardPlayFinishedEntry end:
                     var play=end.CardPlay;
+                    if(!ReferenceEquals(play.Player,Me)||play.IsAutoPlay)Disturb();
                     if(play.IsAutoPlay && ReferenceEquals(play.Player,Me))
                         Keep(automatic,new Played(++autoIndex,Battle.RoundNumber,Array.IndexOf(party,Me.Creature)+1,
                             Title(play.Card),true,ids.CardNumber(play.Card)),16);
                     if(pending is {} request && !play.IsAutoPlay && play.IsLastInSeries && ReferenceEquals(play.Player,Me) &&
                        ReferenceEquals(play.Card,request.Card) && ReferenceEquals(play.Target,request.Target)){
-                        pending=null;finished=number;++serial;
+                        pending=null;finished=number;++serial;completedAt=Environment.TickCount64;
                     }
                     break;
                 case DamageReceivedEntry hit:
@@ -172,10 +206,29 @@ internal static partial class Snapshot
                     }
                     else if(Seat(hit.Dealer)!=null)partial=true;
                     break;
+                case OrbChanneledEntry channel when ReferenceEquals(channel.Orb.Owner,Me):
+                    if(started && clean && pending!=null)additions.Add(channel.Orb);
+                    else Disturb();
+                    break;
                 case BlockGainedEntry block when block.Amount>0 && Seat(block.Receiver)!=null:
+                    if(ReferenceEquals(block.Receiver,Me.Creature)){
+                        if(started && clean && origin!=null && block.CardPlay is {} source && !source.IsAutoPlay &&
+                           ReferenceEquals(source.Player,Me) && ReferenceEquals(source.Card,origin.Card))
+                            blockCredit=checked(blockCredit+block.Amount);
+                        else Disturb();
+                    }
                     if(Seat(block.CardPlay?.Player.Creature) is {} giver)giver.BlockGiven+=block.Amount;
                     break;
                 case PowerReceivedEntry applied when applied.Amount>0 && applied.Power.IsVisible:
+                    if(ReferenceEquals(applied.Power.Owner,Me.Creature)){
+                        if(started && clean && pending!=null && ReferenceEquals(applied.Applier,Me.Creature) &&
+                            applied.Power.Type==PowerType.Buff && applied.Amount<=int.MaxValue &&
+                            applied.Amount==decimal.Truncate(applied.Amount)){
+                            var title=Format(()=>applied.Power.Title.GetFormattedText());
+                            if(title.Length is >0 and <=96 && buffs.Count<32)
+                                buffs[title]=checked(buffs.GetValueOrDefault(title)+(int)applied.Amount);
+                        }else Disturb();
+                    }
                     if(Seat(applied.Applier) is not {} owner)break;
                     var power=applied.Power;
                     if(power.Type==PowerType.Buff && Seat(power.Owner)!=null)owner.Buffs++;
@@ -193,7 +246,7 @@ internal static partial class Snapshot
                 if(entries is IReadOnlyList<CombatHistoryEntry> rows){
                     while(processed<rows.Count)Count(rows[processed++]);
                 }else foreach(var e in entries.Skip(processed)){++processed;Count(e);}
-            }catch{partial=true;}
+            }catch{partial=true;Disturb();}
         }
         private void End(CombatRoom ended){
             try{
@@ -214,13 +267,16 @@ internal static partial class Snapshot
                 var pen=Me.Relics.SingleOrDefault(r=>r.ShowCounter&&CounterKind(r)=="PenNib");
                 if(pen!=null)priorPen=pen.DisplayAmount;
             }catch{ /* Unknown is not a trigger. */ }
-            pending=choice;sentAt=Environment.TickCount64;
+            ++attempt;choosing=false;requestRound=Battle.RoundNumber;initialBlock=Me.Creature.Block;
+            blockCredit=0;additions.Clear();buffs.Clear();started=false;clean=true;
+            origin=pending=choice;sentAt=Environment.TickCount64;
         }
-        internal void Cancel()=>pending=null;
+        internal void Cancel(){pending=origin=null;clean=started=choosing=false;}
         internal bool BrieflyWait=>pending!=null && Environment.TickCount64-sentAt<165;
-        private object Evidence()=>new {serial,finished,autoIndex,automatic=automatic.ToArray()};
+        private object Evidence()=>new {attempt,serial,finished,autoIndex,automatic=automatic.ToArray(),external,
+            isolated=LocalReceipt>0,buffs=LocalReceipt>0?buffs.Select(p=>new {name=p.Key,amount=p.Value}).ToArray():null};
         internal object Observe(Foe[] visible){
-            if(pending!=null && Environment.TickCount64-sentAt>12000)pending=null;
+            if(pending!=null && (requestRound!=Battle.RoundNumber||!choosing&&Environment.TickCount64-sentAt>12000))Cancel();
             foes.Clear();
             foreach(var foe in visible)
                 if(NumbersVisible(foe))foes.Add(foe.Entity,foe);

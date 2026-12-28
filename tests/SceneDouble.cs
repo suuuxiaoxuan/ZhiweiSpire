@@ -23,6 +23,7 @@ using MegaCrit.Sts2.Core.MonsterMoves.Intents;
 
 namespace MegaCrit.Sts2.Core.Models.Monsters{ public class Osty{} }
 namespace Godot {
+    public class TextureRect:CanvasItem {public object Texture=new();}
     public enum MouseButton{Left}
     public class InputEventMouseButton{public MouseButton ButtonIndex;public bool Pressed;}
     public class Node {
@@ -100,6 +101,8 @@ namespace MegaCrit.Sts2.Core.Entities.Cards {
     public enum PileType {Hand,None}
     public class CardModel {
         public string Title="合成手牌",Type="Skill",TargetType="AnyEnemy";
+        public CardModel CloneOf;
+        public bool IsEnchantmentPreview;
         public bool mine=true,HasStarCostX,CostsX;
         public int CurrentStarCost=-1;
         public CardModel EnergyCost=>this;
@@ -195,6 +198,7 @@ namespace MegaCrit.Sts2.Core.Combat.History.Entries {
     public class CardPlay { public bool IsAutoPlay,IsLastInSeries=true;public CardModel Card;public Player Player;public Creature Target; }
     public class CardPlayStartedEntry:CombatHistoryEntry {public CardPlay CardPlay;}
     public class CardPlayFinishedEntry:CombatHistoryEntry {public CardPlay CardPlay;}
+    public class OrbChanneledEntry:CombatHistoryEntry {public OrbModel Orb;}
     public class DamageReceivedEntry:CombatHistoryEntry {
         public MegaCrit.Sts2.Core.ValueProps.ValueProp Props=new();
         public Creature Dealer,Receiver;

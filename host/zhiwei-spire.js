@@ -1,7 +1,7 @@
 'use strict';
 const {receive,propose,directPlay,readDeck,choose}=require('./zhiwei-spire-pipe');
 const {project,stamp,deckText}=require('./zhiwei-spire-view');
-const {describe}=require('./zhiwei-spire-delta');
+const {describe,structured}=require('./zhiwei-spire-delta');
 const plans=require('./zhiwei-spire-plan');
 const {mapView}=require('./zhiwei-spire-atlas');
 
@@ -184,15 +184,17 @@ function render(board,name,args,id,events,notice,prefix,cached) {
     if(!parts.size)return {text:'未在当前可见局面或本局已送达的词条中找到这个确切名称。'};
     text=[past.length?'〔本局先前的解释，非当前状态〕':'〔当前显示 · 只读〕',...parts].join('\n');
   } else {
-    const view=describe(board,events,id,args.full);
+    const packet=board.structured&&!args.full&&structured(board,events,id);
+    const view=packet||describe(board,events,id,args.full);
     base=view.base;
     intro=!same.some(e=>e.intro);
-    const lite=board.brief&&!args.full&&(!view.delta||view.lines.length||view.heading)&&require('./decisions').compact(board,same);
+    const lite=!packet&&board.brief&&!args.full&&(!view.delta||view.lines.length||view.heading)&&require('./decisions').compact(board,same);
     if(lite){view.lines=lite.lines;view.heading=lite.heading;}
     if(!lite&&board.manual&&!args.full){
       view.lines=view.lines.map(s=>require('./decisions').potionMenu(s.split('\n')).join('\n'));
     }
-    const badge=lite?'〔战斗〕':view.delta?'〔未列部分同前〕':'〔当前全景〕';
+    const badge=packet?(view.delta?'〔结构化增量〕':'〔结构化基线 · order 为手牌号顺序，出牌仍填位置〕'):
+      lite?'〔战斗〕':view.delta?'〔未列部分同前〕':'〔当前全景〕';
     // Keep the new one-use action code even when the entire board is unchanged.
     const code=view.delta?notice.replace(/（(?:可直接打一张|提议一张，需本机玩家点确认)）$/u,''):notice;
     text=prefix+(intro?primer+'\n':'')+badge+view.heading+(view.heading?code:code.replace(/^｜/,''))
@@ -243,6 +245,8 @@ class SpireReader {
     const interrupt=reason=>{
       // A gap invalidates the delta chain, not definitions actually seen.
       for(const e of this.witnesses.values())e.base=null;
+      // A manual session can outlive the bounded cross-turn witness cache.
+      if(manual)for(const e of events)e.base=null;
       return unavailable(reason);
     };
     const refresh=async(name,args,callId,signal,prefix='',previousCode,provided,continuation)=>{
@@ -307,6 +311,8 @@ class SpireReader {
         // outside the map. It is never evidence for suppressing a first view.
         if(this.bookmark?.run!==board.run||this.bookmark.act!==board.act)this.bookmark=null;
         board.manual=manual;
+        board.structured=manual&&combined&&this.structured===true;
+        board.request=this.viewRequest;
         board.decisionBrief=manual&&this.decisionBrief===true;
         board.mini=manual&&(this.mini===true||board.decisionBrief);
         board.brief=manual&&combined&&frame.fight&&!(board.mini&&frame.fight.phase==='Wait')&&

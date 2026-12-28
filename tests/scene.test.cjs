@@ -57,7 +57,7 @@ test('visible zero arrows annotate rather than override game legality; only cred
   a.match(report.text,/P1｜4｜13｜0｜0｜1\/1｜1/);
   a.deepEqual(player.recap.links,[{from:1,to:2,factor:3,hits:1,hp:15}]);
   a.match(report.text,/P1 击倒×3 → P2.*扣血15/);
-  a.match(report.text,/P2｜20｜0｜8｜6｜0\/0｜0/);
+  a.match(report.text,/P2｜20｜5｜8｜6｜0\/0｜0/); // the late block in the continuation fixture
   a.match(report.text,/协助增伤无法单独核算/);
 });
 test('crystal sphere: explicit switch, compact coordinates, current ticket and no repeat charge',async()=>{
@@ -205,6 +205,63 @@ test('a hover, another grid, the wrong copy and replacing an earlier pick never 
   a.equal(effect(x,swapped,'select',0),false);
   const dup=structuredClone(x);dup.menu.choices[0].pickId=dup.menu.grid.selected[0].instance;
   a.throws(()=>inspect(dup));
+});
+
+test('native foreground combat-pile selection is a handoff, not a play finish or failure',async()=>{
+  const {inspect,sequence}=require('../host/zhiwei-spire-plan');
+  const {priorFollow:b,follow:f,pileOne:g}=player;
+  const calls=[],statuses=[];
+  a.equal(f.menu.followUp.battle,b.fight.battle);
+  a.equal(f.menu.followUp.instance,b.fight.hand[0].instance);
+  a.equal(f.fight,null);a.equal(f.screen,'Overlay');
+  const r=await sequence({active:()=>true,manual:true,read:async()=>f,delay:async()=>{},
+    receipt:s=>statuses.push(s),play:async p=>{calls.push(p);return {v:1,status:'submitted'};}},
+    b,{cards:[{card:1,enemy:1}],endTurn:true});
+  a.deepEqual(statuses,['已进入后续选择']);a.equal(calls.length,1);
+  a.match(r.text,/等待玩家决策/);a.equal(r.board,f);
+  a.match(inspect(g).state.menu,/已选 1\/2/);a.equal(g.menu.choices[0].pickId!==g.menu.grid.selected[0].instance,true);
+});
+
+test('simple two-card event through native controls: two copies, picked, confirm separately',async()=>{
+  const {inspect,menu}=require('../host/zhiwei-spire-plan');
+  const {cheeseBefore:b,cheeseOne:x,cheeseTwo:y}=player;
+  a.deepEqual(inspect(b).codes,['select1','select2']);
+  a.deepEqual(inspect(x).codes,['select2']);a.deepEqual(inspect(y).codes,['confirm1']);
+  const clicks=[];
+  for(const [v,w,code,rx] of [[b,x,'select1',/已选 1\/2：合成手牌#1/],
+      [x,y,'select2',/已选 2\/2：合成手牌#1、合成手牌#2；可确认，尚未确认/]]){
+    const r=await menu({active:()=>true,manual:true,read:async()=>w,delay:async()=>{},
+      act:async p=>{clicks.push(p);return {v:1,status:'submitted'};}},v,{choice:code},inspect(v).codes);
+    a.match(r.text,rx);a.match(inspect(w).state.menu,/已选 [12]\/2/);
+  }
+  a.equal(clicks.length,2);a.equal(clicks[0].option,1);a.equal(clicks[1].option,1);
+  a.notEqual(clicks[0].token,clicks[1].token);
+});
+
+test('only a visible quest icon on a real map node reaches full and delta; no extra vote',async()=>{
+  let b=player.route;
+  const run=new SpireReader(async()=>b,'player').turn([]);
+  a.doesNotMatch(await run('spire_state',{},{callId:'start'}),/★/);
+  b=player.markedRoute;
+  a.match(await run('spire_state',{},{callId:'show'}),/地图变化.*3:1精英★.*藏宝图/);
+  a.doesNotMatch(await run('spire_state',{},{callId:'same'}),/地图变化/);
+  const full=await run('spire_state',{map:true},{callId:'all'});
+  a.match(full,/3:1精英★/);a.doesNotMatch(full,/map\d+ · 行3列1|600/);
+  b=player.route;
+  a.match(await run('spire_state',{},{callId:'gone'}),/★不再显示/);
+});
+
+test('a reread repeats 1/2 and the exact copy, even when only the enchanted preview is on the holder',async()=>{
+  for(const [first,second] of [[player.cheeseBefore,player.cheeseOne],[player.enchantFirst,player.enchanted]]){
+    const {picked}=require('../host/decisions');
+    a.equal(picked(first,second,0).instance,1);
+    a.equal(picked(first,second,1),undefined);
+    const run=new SpireReader(async()=>second,'player').turn([]);
+    for(const callId of ['once','again']){
+      const text=await run('spire_state',{},{callId});
+      a.match(text,/已选 1\/2.*合成手牌#1/);a.doesNotMatch(text,/select1 ·/);
+    }
+  }
 });
 test('scene history separates overflow from actual loss and keeps attribution and timeline apart',()=>{
   const r=require('../host/decisions').recap(player.route);

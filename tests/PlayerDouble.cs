@@ -171,11 +171,17 @@ namespace MegaCrit.Sts2.Core.Nodes.Screens.Map {
     public partial class NMapScreen {public bool IsTravelEnabled=true,IsTraveling,IsDebugTravelEnabled;
         public bool onScreen=true;public bool IsNodeOnScreen(NMapPoint p)=>onScreen;}
     public class NMapPoint:Button {public MapPoint Point=new();public MapPointState State;}
+    public class NNormalMapPoint:NMapPoint {
+        private readonly TextureRect _questIcon=new();
+        public TextureRect Mark=>_questIcon;
+    }
 }
 namespace MegaCrit.Sts2.Core.Nodes.Cards.Holders {
     public class NPreviewCardHolder:NCardHolder{}
     public partial class NCardHolder {
     public Outline CardHighlight=new();
+    public CardModel Bound;
+    public CardModel CardModel=>Bound??Model;
     public Button Hitbox=new();public bool IsShowingUpgradedCard;
     public static class SignalName {public const string Pressed="Pressed";}
     public int presses,selected;public bool wired=true;
@@ -196,6 +202,17 @@ namespace MegaCrit.Sts2.Core.Nodes.Screens.CardSelection {
     public class NChooseACardSelectionScreen:CanvasItem{}
     public class NChooseABundleSelectionScreen:CanvasItem{}
     public class NCardGridSelectionScreen:CanvasItem{}
+    public class NSimpleCardSelectScreen:NCardGridSelectionScreen{
+        private MegaCrit.Sts2.Core.CardSelection.CardSelectorPrefs _prefs=new(){MinSelect=2,MaxSelect=2};
+        private readonly HashSet<CardModel> _selectedCards=new();
+        public void Pick(CardModel c){_selectedCards.Add(c);}
+        public int Max=>_prefs.MaxSelect;
+    }
+    public class NCombatPileCardSelectScreen:NCardGridSelectionScreen{
+        private MegaCrit.Sts2.Core.CardSelection.CardSelectorPrefs _prefs=new(){MinSelect=1,MaxSelect=1};
+        private readonly HashSet<CardModel> _selectedCards=new();
+        public void Multi(CardModel c){_prefs.MaxSelect=2;_selectedCards.Add(c);}
+    }
     public class NDeckCardSelectScreen:NCardGridSelectionScreen{
         public CanvasItem preview;
         public override T GetNodeOrNull<T>(string path) => path=="%PreviewContainer"?preview as T:null;
@@ -212,7 +229,12 @@ namespace MegaCrit.Sts2.Core.Nodes.Screens.CardSelection {
         public CanvasItem preview;
         public override T GetNodeOrNull<T>(string path) => path=="%PreviewContainer"?preview as T:null;
     }
-    public class NDeckEnchantSelectScreen:NCardGridSelectionScreen{}
+    public class NDeckEnchantSelectScreen:NCardGridSelectionScreen{
+        private MegaCrit.Sts2.Core.CardSelection.CardSelectorPrefs _prefs=new(){MinSelect=2,MaxSelect=2};
+        private readonly HashSet<CardModel> _selectedCards=new();
+        public void Pick(CardModel c){_selectedCards.Add(c);}
+        public int Max=>_prefs.MaxSelect;
+    }
     public class NCardRewardAlternativeButton:Button{}
     public class NChoiceSelectionSkipButton:Button{}
 }
@@ -394,6 +416,14 @@ public static class PlayerCases {
         board.Ui.ActiveHolders.Insert(0,clone);me.Cards.Add(clone.Model);
         Must(Send(new Request(replaced.Token,1,1,0,true))=="stale" && clone.Model.plays==0,"same-name substitution");
         board.Ui.ActiveHolders.Remove(clone);me.Cards.Remove(clone.Model);
+        hand.Model.TargetType="Self";
+        var enterSetup=new Request(Get("end").Token,1,0,0,true);
+        board.node.visible=false;
+        Must(Send(enterSetup)=="stale" && enterSetup.Reason=="enemies","lost opponent before setup");
+        var leaveSetup=new Request(Get("end").Token,1,0,0,true);
+        board.node.visible=true;
+        Must(Send(leaveSetup)=="stale" && leaveSetup.Reason=="enemies","opponent back before setup card");
+        hand.Model.TargetType="AnyEnemy";
         Stale("end",()=>me.Energy--);
         Stale("end",()=>root.top=new CanvasItem());Top(board);
         Stale("end",()=>NModalContainer.Instance.OpenModal=new object());NModalContainer.Instance.OpenModal=null;
@@ -409,7 +439,7 @@ public static class PlayerCases {
         var reverse=Get("end");
         Must(Send(new Request(reverse.Token,1,1,0,true))=="submitted" && Send(reverse)=="stale","card reuse");
         Must(hand.Model.plays==1 && end.clicks==1,"duplicate or wrong action");
-        JsonElement noArrow,proof;
+        JsonElement noArrow,proof,follow,pileOne,priorFollow;
         {
             var history=cm.History;var enemy=board.node.Entity;
             Request Play()=>new(Get("end").Token,1,1,0,true);
@@ -482,6 +512,46 @@ public static class PlayerCases {
             history.Add(new PowerReceivedEntry{Amount=1,Applier=other.Creature,Power=new PowerModel{IsVisible=false,Owner=me.Creature,Type=PowerType.Buff}});
             me.Creature.SetHp(10);me.Creature.SetHp(16);
             Must(Read().GetProperty("recap").ValueKind==JsonValueKind.Null,"midfight summary");
+            // One original request; a real local start, not the sight of a
+            // grid alone, identifies the intermediate selection.
+            priorFollow=Read();
+            Must(Send(new Request(priorFollow.GetProperty("fight").GetProperty("ticket").GetString(),1,1,0,true))=="submitted","follow request");
+            var pilePage=new NCombatPileCardSelectScreen();
+            var option1=new NCardHolder();var option2=new NCardHolder();
+            pilePage.children.AddRange(new Node[]{option1,option2});
+            Top(pilePage,true);
+            Must(Menu().GetProperty("followUp").ValueKind==JsonValueKind.Null,"unrelated overlay");
+            history.Add(new CardPlayStartedEntry{CardPlay=Finish(me)});
+            follow=Read();
+            Must(follow.GetProperty("menu").GetProperty("followUp").GetProperty("instance").GetInt32()>0,"no active origin");
+            pilePage.Multi(option1.Model);pileOne=Read();
+            Must(Index(Menu(),"select",2)==0&&Index(Menu(),"select")==1,"pile toggle");
+            history.Add(new CardPlayFinishedEntry{CardPlay=Finish(me)});
+            Must(Menu().GetProperty("followUp").ValueKind==JsonValueKind.Null,"finished play claimed new page");
+            Top(board);
+            // A rendered rightmost marker changing is not an orb moving
+            // in the queue. Both block and new slots still need evidence.
+            ice.Owner=me;me.OrbQueue.Capacity=3;me.OrbQueue.Orbs.AddRange(new[]{spark,ice});
+            board.children.Add(localOrbs);localOrbs.visible=true;
+            var layout=Play();localOrbs.visible=false;
+            Must(Send(layout)=="submitted","orb layout is not an input");
+            history.Add(new CardPlayStartedEntry{CardPlay=Finish(me)});
+            var fresh=new OrbModel{Owner=me};
+            history.Add(new OrbChanneledEntry{Orb=fresh});
+            history.Add(new BlockGainedEntry{Receiver=me.Creature,CardPlay=Finish(me),Amount=5});
+            history.Add(new CardPlayFinishedEntry{CardPlay=Finish(me)});
+            var late=Play();me.Creature.Block+=5;me.OrbQueue.Orbs.Add(fresh);
+            Must(Send(late)=="submitted","verified delayed own effects");
+            var driftBlock=Play();me.Creature.Block++;
+            Must(Send(driftBlock)=="stale" && driftBlock.Reason=="block","uncredited block ignored");
+            var shift=Play();me.OrbQueue.Orbs.Reverse();
+            Must(Send(shift)=="stale" && shift.Reason=="orbs","different orb order");
+            var power=Play();ice.EvokeVal++;
+            Must(Send(power)=="stale" && power.Reason=="orbs","orb value drift");
+            me.OrbQueue.Orbs.RemoveAt(2);
+            var peerOrb=Play();me.OrbQueue.Orbs.Add(new OrbModel{Owner=me});
+            Must(Send(peerOrb)=="stale" && peerOrb.Reason=="orbs","uncredited orb ignored");
+            board.children.Remove(localOrbs);me.OrbQueue=new();
         }
         var expired=Get("end") with {Deadline=0};Must(Send(expired)=="expired","expired");
         end.fault=true;var fault=Get("end");Must(Send(fault)=="unknown" && Send(GetUnknown(fault))=="stale" && end.clicks==2,"unknown retried");
@@ -521,11 +591,17 @@ public static class PlayerCases {
         var next=new NMapPoint{State=MapPointState.Untravelable};next.Point.coord=(2,3);next.Point.PointType="RestSite";
         var hidden=new NMapPoint{visible=false};hidden.Point.PointType="Boss";
         map.children.AddRange(new[]{place,next,hidden});place.Point.Children.Add(next.Point);place.Point.Children.Add(hidden.Point);
-        var far=new NMapPoint{State=MapPointState.Untravelable};far.Point.coord=(3,1);far.Point.PointType="Elite";
+        var far=new NNormalMapPoint{State=MapPointState.Untravelable};far.Point.coord=(3,1);far.Point.PointType="Elite";
+        far.Mark.parent=far;far.Mark.visible=false;
         map.children.Add(far);next.Point.Children.Add(far.Point);
         run.CurrentMapCoord=(1,2);
         var route=Read();
         var atlas=route.GetProperty("menu").GetProperty("atlas");
+        Must(!atlas[2].GetProperty("marked").GetBoolean(),"invisible quest icon");
+        far.Mark.visible=true;
+        var markedRoute=Read();
+        Must(markedRoute.GetProperty("menu").GetProperty("atlas")[2].GetProperty("marked").GetBoolean(),"visible distant quest icon");
+        far.Mark.A=0;Must(!Menu().GetProperty("atlas")[2].GetProperty("marked").GetBoolean(),"transparent quest icon");
         Must(atlas.GetArrayLength()==3 && atlas[0].GetProperty("here").GetBoolean(),"atlas visible points");
         Must(atlas[0].GetProperty("to").GetArrayLength()==1 &&
              atlas[1].GetProperty("to")[0].GetString()=="3:1","atlas links");
@@ -654,6 +730,27 @@ public static class PlayerCases {
         Must(Index(Menu(),"select")==0&&Index(Menu(),"confirm")==1,"confirm is distinct");
         Use("confirm",ok2);
         var multi=new NDeckCardSelectScreen();Top(multi,true);
+        var simple=new NSimpleCardSelectScreen();Top(simple,true);
+        var cheese1=new NCardHolder();var cheese2=new NCardHolder();
+        simple.children.AddRange(new Node[]{cheese1,cheese2});
+        var cheeseBefore=Read();
+        var cheesePick=Get("select");
+        Must(Send(cheesePick)=="submitted"&&cheese1.presses==1,"simple choose one");
+        simple.Pick(cheese1.Model);simple.children.Reverse();
+        var cheeseOne=Read();Must(Index(Menu(),"select",2)==0,"simple duplicates");
+        simple.Pick(cheese2.Model);var confirmSimple=new NConfirmButton();simple.children.Add(confirmSimple);
+        var cheeseTwo=Read();Must(Index(Menu(),"select")==0&&Index(Menu(),"confirm")==1,"simple ready");
+        var enchant=new NDeckEnchantSelectScreen();Top(enchant,true);
+        enchant.children.AddRange(new Node[]{cheese1,cheese2});
+        var enchantFirst=Read();
+        enchant.Pick(cheese1.Model);cheese1.Bound=cheese1.Model;
+        cheese1.Model=new CardModel{CloneOf=cheese1.Bound,IsEnchantmentPreview=true};
+        var enchanted=Read();
+        Must(Index(enchanted.GetProperty("menu"),"select",2)==0&&
+            enchanted.GetProperty("menu").GetProperty("choices")[0].GetProperty("pickId").GetInt32()==2,"preview toggle");
+        enchant.Pick(new CardModel());
+        Must(Index(Menu(),"select")==0&&Index(Menu(),"confirm")==0,"unseen multi choice");
+        Top(multi,true);
         var panel=multi.preview=new CanvasItem{parent=multi,visible=false};
         var under=new NConfirmButton();var cancel=new NBackButton{parent=panel};
         var apply=new NConfirmButton{parent=panel};
@@ -786,7 +883,8 @@ public static class PlayerCases {
         Must(Menu().GetProperty("choices").GetArrayLength()==0,"unknown overlay");
         Snapshot.PlayerOn=false;
         return JsonSerializer.Serialize(new {ready,pots,deck,route,loot,picks,transformBefore,transformAfter,shop,story,
-            sphereBig,sphereSmall,sphereNext,sphereDone,noArrow,proof,recap,terminal,gridBefore,gridOne,gridTwo},Json);
+            sphereBig,sphereSmall,sphereNext,sphereDone,noArrow,proof,recap,terminal,gridBefore,gridOne,gridTwo,
+            priorFollow,follow,pileOne,markedRoute,cheeseBefore,cheeseOne,cheeseTwo,enchantFirst,enchanted},Json);
     }
 }
 }

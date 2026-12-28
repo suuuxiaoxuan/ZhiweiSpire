@@ -185,11 +185,12 @@ function intentKey(b){
 // Potion targets can disappear during a teammate's turn. They are not
 // authority for a card. End-turn always resolves against the final menu.
 const combatChoices=b=>b.menu?.choices.filter(c=>c.kind!=='discard'&&c.kind!=='use').map(c=>c.kind);
-function changed(a,b,step,allowDraw=false){
+function changed(a,b,step,allowDraw=false,continueSetup=false){
   const f=a.fight,g=b.fight;
   if(!sameSeat(a,b)||a.screen!==b.screen||a.floor!==b.floor||a.act!==b.act||!g||f.battle!==g.battle||g.round!==f.round)return '已换战斗、回合或页面';
   if(!available(g))return '进入等待或选择阶段';
-  if(!g.enemies.length)return '当前无可见敌人，仍在本机出牌阶段';
+  if(!g.enemies.length&&!continueSetup)return '当前无可见敌人，仍在本机出牌阶段';
+  if(!f.enemies.length&&g.enemies.length)return '敌人重新出现，请重新决定';
   if(step.instance==null)return '无法核对该牌实例，不继续或自动结束';
   const old=f.hand.find(c=>c.instance===step.instance), rest=f.hand.filter(c=>c!==old);
   const added=g.hand.filter(c=>!rest.some(r=>r.instance===c.instance));
@@ -265,6 +266,20 @@ function discardSeen(before,now,label){
     p.name&&label?.replace(/^丢弃药水[1-9]\d* /u,'')===p.name&&
     eq(before.potions.filter((_,j)=>j!==i).map(x=>x.name),names));
 }
+function hasFollowUp(before,now,step){
+  // A changed screen is not proof. The mod binds a foreground selector to
+  // a *started*, still unfinished local play of this exact instance.
+  const f=before.fight,s=f.settlement,p=now.menu?.followUp;
+  return !!p && pos(step.instance,2147483647) && Number.isSafeInteger(s?.serial) &&
+    pos(p.attempt,2147483647) && Number.isSafeInteger(s.attempt) && p.attempt===s.attempt+1 &&
+    Number.isSafeInteger(s?.autoIndex) && s.serial===p.serial && s.autoIndex===p.autoIndex &&
+    s.serial>=0 && s.autoIndex>=0 && p.instance===step.instance &&
+    p.battle===f.battle && p.round===f.round && now.floor===before.floor && now.act===before.act &&
+    ((now.screen==='Overlay'&&!now.fight)||(now.screen===before.screen&&now.fight?.battle===p.battle&&
+       now.fight.round===p.round&&now.fight.phase==='Select')) &&
+    nonce(now.menu.ticket) && now.menu.ticket!==f.ticket &&
+    now.menu.choices.some(x=>['select','confirm','back','skip'].includes(x.kind));
+}
 async function settle(ctx,before,step,kind,label,index) {
   const result=await track(ctx,before,step,kind,label,index);
   // A visible move after a request is not proof of *who* played it. If
@@ -275,7 +290,7 @@ async function settle(ctx,before,step,kind,label,index) {
       result.stable=false;result.problem='未核实该实例的主动出牌记录';
     }
   }
-  ctx.receipt?.(result.stable?'已结算':'结果未知');
+  ctx.receipt?.(result.followUp?'已进入后续选择':result.stable?'已结算':'结果未知');
   return result;
 }
 async function track(ctx,before,step,kind,label,index) {
@@ -303,6 +318,11 @@ async function track(ctx,before,step,kind,label,index) {
     inspect(b);
     if(!sameSeat(before,b)||!ctx.active())return {};
     latest=b;
+    if(step && !gap && hasFollowUp(before,b,step)){
+      const key='choice:'+require('./decisions').withoutPaint(b);
+      if(prev===key)return {board:b,followUp:true};
+      prev=key;continue;
+    }
     const g=b.fight, sameBattle=g&&g.battle===before.fight?.battle&&g.round===before.fight?.round;
     if(sameBattle&&g.phase==='Play'&&!available(g)){prev=null;continue;}
     if(step&&sameBattle&&g.phase==='Play'&&(step.instance==null?
@@ -348,6 +368,7 @@ const drift=new Map(Object.entries({
   phase:'当前不可操作、动画中或页面已换',battle:'本局或战斗已切换',seat:'本机或队伍席位已变化',
   round:'回合或语言已变化',resource:'能量或星数已变化',hand:'手牌实例已变化',cost:'费用已变化',
   effect:'牌面效果、可打性或箭数已变化',self:'本机状态、召唤物或计数已变化',recipient:'目标生命、格挡、状态或意图已变化',
+  block:'格挡变化未能核对为本机原牌效果',orbs:'充能球顺序、数值或来源变化',
   target:'原目标已不在场',enemies:'全体目标或意图已变化',option:'操作项、绑定对象或页面已变化',
   selection:'多选进度或页面已变化',board:'当前操作依赖的读数变化',token:'凭证已使用或已被新读数替换'
 }));
@@ -372,6 +393,7 @@ function playback(before,after,step){
     before.fight.battle===after.recap?.battle?after.recap.settlement:null;
   if(!Number.isSafeInteger(old?.autoIndex))return {};
   const active=pos(step.instance,2147483647)&&Number.isSafeInteger(old.serial)&&old.serial>=0&&
+    (old.attempt==null||Number.isSafeInteger(old.attempt)&&current?.attempt===old.attempt+1)&&
     current?.serial===old.serial+1&&current.finished===step.instance;
   const start=old.autoIndex,end=current?.autoIndex;
   if(start<0||!Number.isSafeInteger(end)||end<start||!Array.isArray(current.automatic))return {active,problem:'连带记录不全'};
@@ -380,18 +402,50 @@ function playback(before,after,step){
      r.seat!==before.seat||!pos(r.instance,2147483647)||r.round!==before.fight.round))return {active,problem:'连带记录不完整或已跨回合'};
   return {active,rows};
 }
+function ownBuffs(old,now,proof){
+  if(!proof?.isolated || !Array.isArray(proof.buffs) || !proof.buffs.length ||
+     !Array.isArray(old)||!Array.isArray(now))return false;
+  // Match every actual gain. A disappearance, duplicate name, unexplained
+  // rewrite or teammate's effect is not a positive receipt.
+  const prev=new Map(old.map(p=>[p.name,p])),current=new Set(now.map(p=>p.name));
+  if(prev.size!==old.length||current.size!==now.length||old.some(p=>!current.has(p.name)))return false;
+  return now.every(p=>{
+    const was=prev.get(p.name);
+    if(eq(was,p))return true;
+    const matches=proof.buffs.filter(x=>x?.name===p.name);
+    return matches.length===1&&Number.isSafeInteger(matches[0].amount)&&matches[0].amount>0&&
+      Number.isSafeInteger(p.amount)&&(!was||Number.isSafeInteger(was.amount))&&
+      p.amount-(was?.amount??0)===matches[0].amount;
+  });
+}
+const queue=o=>o&&[o.capacity,o.unknown,o.slots];
 // Re-evaluate the remaining named steps, not another player's unrelated
 // shield. A change caused by our own card may also deserve a new decision.
 function decisionDrift(a,b,remaining,last){
   if(!a.fight?.actionScope||!b.fight?.actionScope||!remaining.length)return;
   const self=board=>board.party[board.seat-1].stats;
-  if(self(a).hp!==self(b).hp||!eq(self(a).powers,self(b).powers))return '本机生命或状态变化';
+  const proof=b.fight.settlement, prior=a.fight.settlement;
+  const outside=Number.isSafeInteger(prior?.external)&&prior.external!==proof?.external;
+  if(self(a).hp!==self(b).hp || self(a).max!==self(b).max)return '本机生命或状态变化';
+  if(!eq(self(a).powers,self(b).powers) && !(proof?.finished===last.instance &&
+     proof.serial===prior?.serial+1 && !outside && ownBuffs(self(a).powers,self(b).powers,proof)))
+    return '本机生命或状态变化';
+  if(self(b).block<self(a).block)return '本机格挡减少';
+  if(self(a).block!==self(b).block||!eq(queue(a.fight.orbs),queue(b.fight.orbs))){
+    if(outside)return '有其他行动且本机格挡或充能球变化，重新判断';
+    if(prior?.attempt!=null&&(!Number.isSafeInteger(prior.external)||proof?.isolated!==true))
+      return '本机格挡或充能球变化来源未核实，重新判断';
+  }
   for(const step of remaining){
     const card=a.fight.hand.find(c=>c.instance===step.instance);
     const live=b.fight.hand.find(c=>c.instance===step.instance);
     if(!card||!live||live.body!==card.body)return '后续牌实例或效果变化';
     if(step.player&&!eq(a.party[step.player-1].stats,b.party[step.player-1].stats))return '后续队友目标状态变化';
     if(step.enemy||['AllEnemies','RandomEnemy'].includes(card.target)){
+      if(outside){
+        const affected=x=>x.fight.enemies.filter(e=>!step.enemy||step.enemy===e.id).map(e=>[e.id,e.stats]);
+        if(!eq(affected(a),affected(b)))return '其他行动期间后续目标状态变化';
+      }
       if(step.enemy&&last.enemy&&last.enemy!==step.enemy){
         const target=x=>x.fight.enemies.find(e=>e.id===step.enemy)?.stats;
         if(!eq(target(a),target(b)))return '后续另一目标受到伤害或状态变化';
@@ -422,7 +476,7 @@ async function sequence(ctx,b,a) {
     if(plan.length===1&&!auto.length&&!incomplete&&!unconfirmed&&!note.includes('已停')&&!note.includes('未执行'))return base;
     const rest=original.slice(cursor).filter((_,i)=>!autoIds.has(plan[cursor+i].instance));
     const end=board?available(board.fight)&&nonce(board.menu?.ticket)&&board.menu.choices.filter(x=>x.kind==='end').length===1?'可':'不可':'待重读';
-    return base+'\n主动打出：'+(active.join('、')||'未核见')+'｜连带打出：'+(auto.join('、')||'未核见')+(incomplete?'（记录不全）':'')+
+    return base+(board?.menu?.followUp?'\n主动已结算：':'\n主动打出：')+(active.join('、')||'未核见')+'｜连带打出：'+(auto.join('、')||'未核见')+(incomplete?'（记录不全）':'')+
       (pending.length?'｜仅提交或未核实：'+pending.join('、'):'')+'｜尚未主动提交：'+(rest.join('、')||'无')+'｜当前结束：'+end;
   }
   const report=(note,board,wait=false)=>({text:receipt(note,board),board,wait});
@@ -450,6 +504,11 @@ async function sequence(ctx,b,a) {
       facts.push('已提交原手牌'+step.card);
       issue=label+'结算未确认，后续未执行，不重试';
       const next=await settle(ctx,b,step);
+      if(next.followUp){
+        pending.pop();unconfirmed=false;
+        facts.push('已开始：'+original[i]+'（尚未结算）');
+        return report('等待玩家决策；后续计划已停，未自动选择或结束回合，不重发',next.board);
+      }
       if(!next.stable){
         if(next.board){
           const log=playback(b,next.board,step);
@@ -462,8 +521,14 @@ async function sequence(ctx,b,a) {
       if(observed.active){pending.pop();active.push(original[i]);unconfirmed=false;}
       if(observed.problem)incomplete=true;
       for(const x of observed.rows||[]){auto.push(faceName(x.name)+'#'+x.instance);autoIds.add(x.instance);}
+      // An already visible setup window is not a victory. Never cross into
+      // or out of it, target a hidden foe, or turn the final step into "end".
+      const rest=plan.slice(i+1),f=b.fight,g=next.board.fight;
+      const continueSetup=ctx.manual===true && observed.active && f.actionScope && g?.actionScope &&
+        !f.enemies.length && !g.enemies.length && g.settlement?.isolated===true && rest.length>0 &&
+        [step,...rest].every(x=>['None','Self'].includes(f.hand.find(c=>c.instance===x.instance)?.target));
       const reason=observed.problem||(observed.rows?.length?'核见本机自动出牌，需重新决定':'')||
-        changed(b,next.board,step,ctx.manual===true)||decisionDrift(b,next.board,plan.slice(i+1),step);
+        changed(b,next.board,step,ctx.manual===true,continueSetup)||decisionDrift(b,next.board,rest,step);
       if(!reason&&next.board.fight.hand.length>b.fight.hand.length-1){
         extraDraw=true;facts.push('另有新牌；只续原计划');
       }
@@ -521,8 +586,9 @@ async function menu(ctx,b,a,codes){
       const picked=next.stable&&require('./decisions').picked(b,next.board,index);
       if(!picked)return {text:msg+'未核实选中该实例；请重读，不重复点选。',refresh:true};
       const g=next.board.menu.grid;
-      return {text:msg+'已选 '+g.selected.length+'/'+g.max+'：'+faceName(picked.name)+'#'+picked.instance+
-        (g.preview?'；已到确认页，尚未确认。':'；选中不等于确认。'),board:next.board};
+      const confirm=next.board.menu.choices.some(c=>c.kind==='confirm');
+      return {text:msg+'已选 '+g.selected.length+'/'+g.max+'：'+g.selected.map(c=>faceName(c.name)+'#'+c.instance).join('、')+
+        (g.preview?'；已到确认页，尚未确认。':confirm?'；可确认，尚未确认。':'；选中不等于确认。'),board:next.board};
     }
     if(kind==='confirm'&&b.menu.grid&&next.stable){
       const preview=next.board.menu?.grid?.preview;

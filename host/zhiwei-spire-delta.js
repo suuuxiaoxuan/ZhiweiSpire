@@ -112,6 +112,7 @@ function describe(board,events,id,full) {
     if(a.round!==b.round)heading='第'+b.round+'回合 '+b.phase;
     else if(phase)heading=b.phase;
     actors(a.actors,b.actors,out);
+    if(a.setup!==b.setup)out.push(b.setup||'布置窗口已变化，按当前目标和可打性重新判断');
     if(a.orbs!==b.orbs)out.push(b.orbs||'球：当前无读数');
     if(b.resources)resources(a.resources,b.resources,out);
     if(b.hand){
@@ -126,6 +127,7 @@ function describe(board,events,id,full) {
     }
     if(a.offers!==b.offers&&b.offers)out.push(b.offers);
     if(a.menu!==b.menu)out.push(b.menu||'上一页选择已收起');
+    else if(b.selection)out.push(b.selection); // a reread must still identify the selected copies
     const gold=change('金币',a.items.gold,b.items.gold);
     if(gold)out.push(gold);
     for(const [k,title] of [['relics','遗物'],['potions','药水']]){
@@ -154,4 +156,54 @@ function describe(board,events,id,full) {
     b.items.relics.every((x,i)=>prior.state.items.relics[i].name===x.name)?prior.inventoryId:null;
   return {base:{key:board.key,run:board.run,state:b,required,inventoryId},heading,lines:out,delta};
 }
-module.exports={describe};
+// Only sanitized projection fields become wire keys or values. The public
+// hand order is independent of the immutable ids used to compare copies.
+function decisionState(board){
+  const s=board.state,h=s.hand;
+  const byId={},actors={},intent={};
+  for(const c of h.cards)byId[c.instance]={
+    name:c.name,cost:c.energy,star:c.star,type:c.type,target:c.target,
+    playable:c.playable,shot:c.shot,text:c.detail
+  };
+  for(const x of s.actors.values()){
+    actors[x.id]={name:x.name,hp:x.hp,max:x.max,block:x.block,powers:x.powers.map(p=>p.text)};
+    if(x.id.startsWith('敌')){
+      Object.assign(actors[x.id],{pos:x.position,targetable:x.targetable});
+      intent[x.id]=x.intent;
+    }
+  }
+  const q=s.orbQueue;
+  const orbs=q?.slots?{...q,slots:Object.fromEntries(q.slots.map((o,i)=>[i+1,o]))}:q;
+  return {act:board.act,floor:board.floor,seat:board.seat,round:s.round,phase:s.phase,ready:s.ready,
+    setup:s.setup||'',...s.resources,actors,intent,hand:{order:h.cards.map(c=>c.instance),byId},orbs,
+    gold:s.items.gold,relics:s.items.relics.map(x=>x.text),potions:s.items.potions.map(x=>x.text),
+    controls:require('./decisions').potionMenu((s.menu||'').split('\n').slice(1))};
+}
+// Diff fixed projections, never raw incoming objects. Arrays replace as a
+// unit; null removes a key or means its old value is no longer known.
+function patch(a,b){
+  if(a===b)return;
+  if(Array.isArray(b))return JSON.stringify(a)===JSON.stringify(b)?undefined:b;
+  if(!a||!b||typeof a!=='object'||typeof b!=='object')return b??null;
+  const out={};
+  for(const k of new Set([...Object.keys(a),...Object.keys(b)])){
+    const v=patch(a[k],b[k]);
+    if(v!==undefined)out[k]=v;
+  }
+  if(Object.keys(out).length)return out;
+}
+function structured(board,events,id){
+  const s=board.state;
+  if(!s.hand?.identified||s.hand.partial||!Number.isSafeInteger(board.request))return;
+  const prior=events.findLast(e=>e.base)?.base;
+  const body=decisionState(board);
+  const delta=!!(prior?.body&&prior.key===board.key&&s.round>=prior.state.round&&
+    witnessed(prior.required,events)&&prior.required.length<128);
+  const data=delta?patch(prior.body,body):body;
+  const required=!delta?[id]:data?[...prior.required,id]:prior.required;
+  const rev=data?board.request:prior.rev;
+  const base={key:board.key,run:board.run,state:s,body,rev,required};
+  const packet={base:delta?prior.rev:null,rev,set:data||{}};
+  return {base,delta,structured:true,heading:'',lines:['Δ'+JSON.stringify(packet).replace(/\u2028|\u2029/g,' ')]};
+}
+module.exports={describe,structured};

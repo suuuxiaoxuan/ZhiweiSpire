@@ -75,11 +75,20 @@ function effect(a,b,kind,index){
     return destinations(a)!==destinations(b)||inventory(a)!==inventory(b)||JSON.stringify(a.offers)!==JSON.stringify(b.offers);
   return false;
 }
-function orbText(o){
-  if(o==null)return '';
+function orbState(o){
+  if(o==null)return null;
   if(o.unknown||!Number.isInteger(o.capacity)||o.capacity<1||o.capacity>64||!Array.isArray(o.slots)||
      o.slots.length>o.capacity||o.slots.some(x=>typeof x?.name!=='string'||!x.name||x.name.length>96||
-     /[\p{Cc}\p{Cf}]/u.test(x.name)||!Number.isFinite(x.passive)||!Number.isFinite(x.evoke)))return '球：未核实';
+     /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(x.name)||!Number.isFinite(x.passive)||!Number.isFinite(x.evoke)))return {unknown:true};
+  const size=o.slots.length;
+  return {capacity:o.capacity,size,right:Number.isInteger(o.right)&&o.right>=1&&o.right<=size?o.right:null,
+    next:size?1:null,evicts:size===o.capacity?1:null,
+    slots:o.slots.map(({name,passive,evoke})=>({name,passive,evoke}))};
+}
+function orbText(o){
+  o=orbState(o);
+  if(!o)return '';
+  if(o.unknown)return '球：未核实';
   const n=o.slots.length;
   return '球 '+n+'/'+o.capacity+'（被动/激发）：'+o.slots.map((x,i)=>(i+1)+x.name+x.passive+'/'+x.evoke).join(' ') +
     (n?'｜下次激发1':'')+(n===o.capacity?'，再生成挤出1':'｜空'+(o.capacity-n))+
@@ -112,6 +121,7 @@ function compact(board,events){
       ' '+(x.hp==null?'HP?':x.hp<=0?'倒地':x.hp+'/'+x.max)+' B'+(x.block??'?')+
       (x.powers.length?' '+x.powers.map(p=>p.text).join(' '):'')+(x.intent?' → '+x.intent:''));
   }
+  if(b.setup)out.push(b.setup);
   if(b.orbs)out.push(b.orbs);
   else if(prior?.orbs)out.push('球：当前无读数');
   const known=new Set(),details=[];
@@ -136,6 +146,7 @@ function compact(board,events){
     const menu=potionMenu(b.menu.split('\n').slice(1));
     // Keep current action ids even if the rest of the controls have not moved.
     if(brief&&b.menu===prior.menu){
+      if(b.selection)out.push(b.selection);
       out.push('操作同前：'+board.codes.join(' '));
     }else out.push(...menu);
   }
@@ -197,4 +208,4 @@ function recap(frame){
   lines.push('扣血不计溢出；回血↑按受方生命回升。协助增伤无法单独核算，额外伤害未知，不作零。');
   return {id:r.battle,text:lines.join('\n')};
 }
-module.exports={decision,orbText,compact,potionMenu,withoutPaint,localVote,effect,picked,recap};
+module.exports={decision,orbState,orbText,compact,potionMenu,withoutPaint,localVote,effect,picked,recap};

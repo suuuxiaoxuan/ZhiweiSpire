@@ -23,7 +23,25 @@ internal static partial class Snapshot
     private sealed record Permit(View View, byte[] Board, long Deadline, object[]? Keys, PlayScope? Scope);
     private sealed record PlayScope(object Run,object Room,object Battle,object Me,int Seat,int Round,int Energy,int Stars,
         string Locale, Creature[] Party, CardModel[] Hand, Card[] Cards,
-        string[] Allies, Dictionary<int,string> Opponents, string Counters);
+        string[] Allies, Dictionary<int,string> Opponents, string Counters,
+        string Vitals,int? Block,OrbLock Orbs,int Receipt);
+    private static string? SelfDrift(PlayScope a,PlayScope b,bool card){
+        if(a.Vitals!=b.Vitals||a.Counters!=b.Counters)return "self";
+        var log=observing;
+        bool credited=card && log!=null && ReferenceEquals(a.Battle,log.Battle) && a.Receipt>0 &&
+            a.Receipt==b.Receipt && b.Receipt==log.LateReceipt;
+        if(a.Block!=b.Block && !(credited && a.Block is int from && b.Block is int to && log!.BlockMatches(from,to)))
+            return "block";
+        var x=a.Orbs;var y=b.Orbs;
+        if(x.Capacity!=y.Capacity || x.Capacity<0 || x.Slots.Length>y.Slots.Length)return "orbs";
+        for(int i=0;i<x.Slots.Length;i++)
+            if(!ReferenceEquals(x.Slots[i].Model,y.Slots[i].Model)||x.Slots[i]!=y.Slots[i])return "orbs";
+        // Only a proven append can arrive late. Replacement, evocation,
+        // changed values and uncredited additions require a new decision.
+        for(int i=x.Slots.Length;i<y.Slots.Length;i++)
+            if(!credited||!log!.Added(y.Slots[i].Model))return "orbs";
+        return null;
+    }
     // Freeze values as well as object identities: stats on a live actor mutate in place.
     private static string? Drift(PlayScope a, PlayScope? b,Request r,int selected=-1)
     {
@@ -41,7 +59,7 @@ internal static partial class Snapshot
             if(x.Cost!=y.Cost||x.Star!=y.Star)return "cost";
             if((selected<0||selected==i)&&(x.ShotArrows!=y.ShotArrows||x.Body!=y.Body||x.Playable!=y.Playable))return "effect";
         }
-        if(a.Allies[a.Seat-1]!=b.Allies[b.Seat-1]||a.Counters!=b.Counters)return "self";
+        if(SelfDrift(a,b,selected>=0) is {} drift)return drift;
         var aim=selected<0?"end":a.Cards[selected].Target;
         if(aim=="AllAllies"&&!a.Allies.SequenceEqual(b.Allies))return "recipient";
         if(r.Player>0&&r.Player<=a.Allies.Length&&a.Allies[r.Player-1]!=b.Allies[r.Player-1])return "recipient";
@@ -49,6 +67,8 @@ internal static partial class Snapshot
             if(!b.Opponents.ContainsKey(r.Enemy))return "target";
             if(a.Opponents.GetValueOrDefault(r.Enemy)!=b.Opponents[r.Enemy])return "recipient";
         }
+        // A self card still belongs to the decision window it came from.
+        if((a.Opponents.Count==0)!=(b.Opponents.Count==0))return "enemies";
         if((aim is "end" or "AllEnemies" or "RandomEnemy") &&
            (a.Opponents.Count!=b.Opponents.Count||a.Opponents.Any(k=>b.Opponents.GetValueOrDefault(k.Key)!=k.Value)))return "enemies";
         return null;

@@ -14,13 +14,13 @@ function decode(raw){
     const key=v.row+':'+v.col;
     if(nodes.has(key)||v.here&&current)return;
     if(v.here)current=key;
-    nodes.set(key,{key,row:v.row,col:v.col,kind:v.kind,visited:v.visited,to:v.to});
+    nodes.set(key,{key,row:v.row,col:v.col,kind:v.kind,visited:v.visited,marked:v.marked===true,to:v.to});
   }
   const lines=new Map();
   for(const v of [...nodes.values()].sort(compare)){
     if(v.to.some(k=>k===v.key||!nodes.has(k))||new Set(v.to).size!==v.to.length)return;
     const to=v.to.map(k=>nodes.get(k)).sort(compare).map(n=>n.key);
-    lines.set(v.key,v.key+v.kind+(v.visited?'✓':'')+(to.length?'→'+to.join(','):''));
+    lines.set(v.key,v.key+v.kind+(v.marked?'★':'')+(v.visited?'✓':'')+(to.length?'→'+to.join(','):''));
   }
   const seen=new Set(),stack=new Set();
   function acyclic(k){
@@ -33,7 +33,8 @@ function decode(raw){
   if([...nodes.keys()].every(acyclic))return {current,lines};
 }
 function full(a,live){
-  return '〔幕'+a.act+(live?'全图':'上次所见地图，非实时')+'｜行:列→相连点，✓已走〕'+
+  return '〔幕'+a.act+(live?'全图':'上次所见地图，非实时')+'｜行:列→相连点，✓已走'+
+    ([...a.lines.values()].some(v=>v.includes('★'))?'，★任务标记（如藏宝图）':'')+'〕'+
     (a.current?(live?'当前位置 ':'当时位置 ')+a.current:'位置未显示')+'\n'+[...a.lines.values()].join('；');
 }
 function mapView(board,events,id,args,cached){
@@ -55,7 +56,10 @@ function mapView(board,events,id,args,cached){
     return {text:full(atlas,true),atlas};
   const diff=[];
   if(now.current!==previous.current)diff.push(now.current?'当前位置 '+now.current:'位置未显示');
-  for(const [k,line] of now.lines)if(line!==previous.lines.get(k))diff.push(line);
+  for(const [k,line] of now.lines)if(line!==previous.lines.get(k)){
+    const had=previous.lines.get(k)?.includes('★');
+    diff.push(line+(line.includes('★')?'（任务标记，如藏宝图）':had?'（★不再显示）':''));
+  }
   for(const k of previous.lines.keys())if(!now.lines.has(k))diff.push(k+'不再显示');
   if(!diff.length)return {};
   atlas.required=[...previous.required,id];

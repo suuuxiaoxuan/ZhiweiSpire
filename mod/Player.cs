@@ -42,6 +42,8 @@ internal static partial class Snapshot
         public int? Arrows;
         public object? EndButton;
         public GridState? Grid;
+        public bool ChoicePage;
+        public object? FollowUp;
         public bool RewardPage;
         public bool StopPlay;
         public bool HasActions => Actions.Count>0;
@@ -60,7 +62,7 @@ internal static partial class Snapshot
             Rows.Add(new Row(kind,text,tips??Array.Empty<Tip>(),rewardId,pickId));
             Actions.Add(send);
         }
-        public object Export(string? token) => new {ticket=HasActions?token:null,info=Info,choices=Rows,atlas=Atlas,grid=Grid};
+        public object Export(string? token) => new {ticket=HasActions?token:null,info=Info,choices=Rows,atlas=Atlas,grid=Grid,followUp=FollowUp};
     }
 
     private sealed record MenuPermit(string Token,object[] Keys,byte[] Board,long Deadline,PlayScope? Scope,int End,object? EndButton);

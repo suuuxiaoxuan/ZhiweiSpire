@@ -334,7 +334,10 @@ internal static partial class Snapshot
         string Kind(MapPoint p) => p.PointType.ToString() switch{
                 "Unknown"=>"?","Shop"=>"商店","Treasure"=>"宝箱","RestSite"=>"营地",
                 "Monster"=>"普通战","Elite"=>"精英","Boss"=>"首领","Ancient"=>"先古之民",_=>"未标明"};
-        string Place(MapPoint p) => $"行{p.coord.row}列{p.coord.col}·{Kind(p)}";
+        // Only the icon drawn on the public map. Never inspect Point.Quests,
+        // the contents of '?' rooms, or the location stored by a quest model.
+        var marked=all.Where(QuestIconShown).Select(n=>n.Point).ToHashSet();
+        string Place(MapPoint p) => $"行{p.coord.row}列{p.coord.col}·{Kind(p)}"+(marked.Contains(p)?"★任务标记":"");
         // Scrollable icons are readable, not necessarily clickable. Never walk
         // through an undisplayed point, or inspect the outcome of a '?' room.
         var drawn=all.OrderBy(n=>n.Point.coord.row).ThenBy(n=>n.Point.coord.col).ToArray();
@@ -344,7 +347,7 @@ internal static partial class Snapshot
             var current=run.CurrentMapCoord;
             m.Atlas=drawn.Select(n=>new {
                 row=n.Point.coord.row,col=n.Point.coord.col,kind=Kind(n.Point),
-                visited=n.State==MapPointState.Traveled,
+                visited=n.State==MapPointState.Traveled,marked=marked.Contains(n.Point),
                 here=current is {} c && c.row==n.Point.coord.row && c.col==n.Point.coord.col,
                 to=drawn.Where(dest=>n.Point.Children.Contains(dest.Point))
                     .Select(dest=>$"{dest.Point.coord.row}:{dest.Point.coord.col}").ToArray()
@@ -407,6 +410,14 @@ internal static partial class Snapshot
             Button(m,back,inventory,"back","收起商店");
     }
 
+    private static bool QuestIconShown(NMapPoint point){
+        if(point is not NNormalMapPoint normal)return false;
+        try{
+            const System.Reflection.BindingFlags flags=System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic;
+            return typeof(NNormalMapPoint).GetField("_questIcon",flags)?.GetValue(normal) is TextureRect icon &&
+                normal.IsAncestorOf(icon) && Shown(icon) && icon.Texture!=null;
+        }catch{return false;}
+    }
     // The highlight node itself stays visible even when its outline is off.
     // Report only the rendered cue, never infer a selected count from it.
     private static bool OutlineShown(NCardHolder holder)
@@ -524,28 +535,44 @@ internal static partial class Snapshot
         public readonly HashSet<CardModel> Seen=new(ReferenceEqualityComparer.Instance);
     }
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<CanvasItem,PickPage> pickPages=new();
-    private static GridState? Selection(CanvasItem screen,bool preview){
-        if(screen is not (NDeckUpgradeSelectScreen or NDeckCardSelectScreen or NDeckTransformSelectScreen or NDeckEnchantSelectScreen))return null;
+    // Upgrade/enchant hover may replace the rendered face. Only connect a
+    // preview to a previously visible source by an explicit same-holder
+    // reference. Never collapse real copies by their title or template.
+    private static CardModel PickIdentity(PickPage page,NCardHolder holder,CardModel visible){
+        if((holder.IsShowingUpgradedCard || visible.IsEnchantmentPreview) &&
+           visible.CloneOf is {} original && page.Seen.Contains(original) &&
+           ReferenceEquals(holder.CardModel,original))return original;
+        return visible;
+    }
+    private static GridState? Selection(CanvasItem screen,bool preview,out bool multiple){
+        multiple=false;
+        if(screen is not (NDeckUpgradeSelectScreen or NDeckCardSelectScreen or NDeckTransformSelectScreen or NDeckEnchantSelectScreen
+            or NSimpleCardSelectScreen or NCombatPileCardSelectScreen))return null;
         try{
             const System.Reflection.BindingFlags flags=System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance;
             var type=screen.GetType();
             if(type.GetField("_prefs",flags)?.GetValue(screen) is not MegaCrit.Sts2.Core.CardSelection.CardSelectorPrefs prefs ||
-               prefs.MaxSelect is <2 or >256 || prefs.MinSelect<0 || prefs.MinSelect>prefs.MaxSelect ||
+               prefs.MaxSelect<2)return null;
+            multiple=true;
+            if(prefs.MaxSelect>256 || prefs.MinSelect<0 || prefs.MinSelect>prefs.MaxSelect ||
                type.GetField("_selectedCards",flags)?.GetValue(screen) is not IEnumerable<CardModel> cards)return null;
             var page=pickPages.GetValue(screen,_=>new PickPage());
             if(!preview)foreach(var holder in Visible<NCardHolder>(screen))
-                if(holder.CardNode is {Visibility:ModelVisibility.Visible,Model:{} model} shown && Shown(shown))page.Seen.Add(model);
+                if(holder.CardNode is {Visibility:ModelVisibility.Visible,Model:{} model} shown && Shown(shown))
+                    page.Seen.Add(PickIdentity(page,holder,model));
             var bound=cards.Take(prefs.MaxSelect+1).ToArray();
             if(bound.Length>prefs.MaxSelect || bound.Any(c=>!page.Seen.Contains(c)) ||
                 bound.Distinct(ReferenceEqualityComparer.Instance).Count()!=bound.Length)return null;
-            var items=bound.Select(c=>new Picked(page.Numbers.CardNumber(c),Format(()=>c.Title))).ToArray();
+            var items=bound.Select(c=>new Picked(page.Numbers.CardNumber(c),Format(()=>c.Title))).OrderBy(x=>x.Instance).ToArray();
             if(items.Any(x=>string.IsNullOrWhiteSpace(x.Name)))return null;
             return new GridState(page.Id,prefs.MinSelect,prefs.MaxSelect,preview,items);
         }catch{return null;}
     }
     private static void SelectCards(Menu m,CanvasItem screen)
     {
+        m.ChoicePage=screen is NCardGridSelectionScreen;
         var context=screen switch{
+            NCombatPileCardSelectScreen=>"战斗牌堆选牌",NSimpleCardSelectScreen=>"从当前列表选牌",
             NDeckUpgradeSelectScreen=>"升级牌",NDeckTransformSelectScreen=>"变化牌",
             NDeckEnchantSelectScreen=>"附魔",NDeckCardSelectScreen=>"选择牌组中的牌",
             NCardRewardSelectionScreen=>"领取奖励牌", _=>"选择卡牌"};
@@ -562,7 +589,8 @@ internal static partial class Snapshot
             .Where(p=>p!=null&&screen.IsAncestorOf(p)&&Shown(p)).ToArray();
         if(previews.Length>1){m.Stop("尚未核实唯一预览，请稍后重看。");return;}
         bool preview=previews.Length==1;
-        m.Grid=Selection(screen,preview);
+        m.Grid=Selection(screen,preview,out bool multiple);
+        if(multiple && m.Grid==null){m.Stop("多选进度未能核实，请重读或人工查看，不重复点选。");return;}
         if(m.Grid is {} selection){
             m.Info.Add($"已选 {selection.Selected.Length}/{selection.Max}（至少 {selection.Min}）"+
                 (selection.Selected.Length==0?"":"："+string.Join("、",selection.Selected.Select(x=>$"{x.Name}#{x.Instance}")))+
@@ -615,12 +643,16 @@ internal static partial class Snapshot
             if(screen is not NCardRewardSelectionScreen && holder.IsShowingUpgradedCard)text+="（显示升级面）";
             int? pick=null;
             if(m.Grid is {} status){
-                pick=pickPages.GetValue(screen,_=>new PickPage()).Numbers.CardNumber(card);
+                var sourcePage=pickPages.GetValue(screen,_=>new PickPage());
+                var source=PickIdentity(sourcePage,holder,card);
+                m.Keys.Add(source);
+                pick=sourcePage.Numbers.CardNumber(source);
                 if(status.Selected.Any(x=>x.Instance==pick)){
                     // Do not expose a toggle-off action as another select.
                     m.Info.Add($"已选 #{pick} · "+face.Name+"（不重复点）");
                     continue;
                 }
+                if(status.Selected.Length>=status.Max)continue;
                 text=$"#{pick} · "+text;
             }
             CardOption(m,holder,card,text,face.Tips,screen is NCardRewardSelectionScreen,pick);
@@ -666,6 +698,7 @@ internal static partial class Snapshot
             if(cm.IsPaused || !me.Creature.IsAlive || hand.InCardPlay || !Shown(hand))return;
             if(selecting)
             {
+                m.ChoicePage=true;
                 m.Info.Add("手牌选择中，非打出");
                 int i=0;
                 foreach(var holder in hand.ActiveHolders)

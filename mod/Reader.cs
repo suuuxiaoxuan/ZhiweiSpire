@@ -104,10 +104,13 @@ internal static partial class Snapshot
     internal static string Tag(RunState run)=>Tags.GetValue(run, _ => new RunTag()).Token;
     // Queue is ordered by the game's EvokeNext (head), NOT by node enumeration.
     // Screen-right is only reported if the rendered local slots agree with the queue.
-    private static object? Orbs(Player me,NCombatRoom room){
+    private sealed record Sphere(OrbModel Model,string Name,decimal Passive,decimal Evoke);
+    private sealed record OrbLock(int Capacity,Sphere[] Slots);
+    private static object? Orbs(Player me,NCombatRoom room,out OrbLock guard){
+        guard=new(-1,Array.Empty<Sphere>());
         try{
             var q=me.PlayerCombatState?.OrbQueue;
-            if(q==null||q.Capacity==0)return null;
+            if(q==null||q.Capacity==0){guard=new(0,Array.Empty<Sphere>());return null;}
             var slots=q.Orbs.ToArray();
             if(slots.Length>q.Capacity||slots.Any(o=>!ReferenceEquals(o.Owner,me)))return new{unknown=true};
             int? right=null;
@@ -122,8 +125,12 @@ internal static partial class Snapshot
                     }
                 }
             }catch{ /* layout not stable */ }
-            return new{capacity=q.Capacity,right,slots=slots.Select(o=>new{
-                name=Format(()=>o.Title.GetFormattedText()),passive=o.PassiveVal,evoke=o.EvokeVal
+            // 'right' is rendered geometry, not queue order. It may disappear
+            // for a frame when two nodes cross. Never use it as a play lock.
+            var stable=slots.Select(o=>new Sphere(o,Format(()=>o.Title.GetFormattedText()),o.PassiveVal,o.EvokeVal)).ToArray();
+            guard=new(q.Capacity,stable);
+            return new{capacity=q.Capacity,right,slots=stable.Select(o=>new{
+                name=o.Name,passive=o.Passive,evoke=o.Evoke
             }).ToArray()};
         }catch{return new{unknown=true};}
     }
@@ -229,14 +236,13 @@ internal static partial class Snapshot
         return label != null && Shown(label) && bar.IsAncestorOf(label);
     }
 
-    private static object Stats(Creature creature, bool combat, bool numbersVisible)
+    private sealed record VisibleStats(int? hp,int? max,int? block,Item[] powers);
+    private static VisibleStats Stats(Creature creature, bool combat, bool numbersVisible)
     {
         bool showHp = numbersVisible && creature.HpDisplay != HpDisplay.InfiniteWithoutNumbers;
-        return new {
-            hp = showHp ? creature.CurrentHp : (int?)null, max = showHp ? creature.MaxHp : (int?)null,
-            block = combat && showHp ? creature.Block : (int?)null,
-            powers = combat ? creature.Powers.Where(p => p.IsVisible).Select(Status).ToArray() : Array.Empty<Item>()
-        };
+        return new(showHp?creature.CurrentHp:null, showHp?creature.MaxHp:null,
+            combat&&showHp?creature.Block:null,
+            combat?creature.Powers.Where(p=>p.IsVisible).Select(Status).ToArray():Array.Empty<Item>());
     }
 
     private static object[] Intents(NCreature node, Creature enemy, CombatState battle, bool allowed)
@@ -327,7 +333,7 @@ internal static partial class Snapshot
         if (PlayerOn && Mode == PlayMode.Direct && token != null)
             menu = NewMenu(run, me, room, overlay, map);
         object? fight = null;
-        object[]? combatStats=null;
+        VisibleStats[]? combatStats=null;
         if (!map && overlay == null && room is CombatRoom encounter && cm.IsInProgress)
         {
             var board = NCombatRoom.Instance;
@@ -380,16 +386,18 @@ internal static partial class Snapshot
                    Shown(node) && ReferenceEquals(node.Entity,pet))
                     osty=Stats(pet,true,EnemyHpShown(node));
             }catch{ /* Pet not rendered yet. */ }
-            var orbs=Orbs(me,board);
+            var orbs=Orbs(me,board,out var orbLock);
             combatStats=run.Players.Select(p=>Stats(p.Creature,true,true)).ToArray();
+            var settlement=menu!=null?Follow(cm,run,encounter,me,roster,visible):null;
             if(menu!=null && playing && !selecting && !partial && !menu.StopPlay && Ready(manager,cm,me,hand.InCardPlay))
                 menu.Scope = new PlayScope(run,room,battle,me,seat,battle.RoundNumber,local.Energy,local.Stars,
                     LocManager.Instance.Language,run.Players.Select(p=>p.Creature).ToArray(),refs.ToArray(),cards.ToArray(),
                     combatStats.Select(s=>JsonSerializer.Serialize(s)).ToArray(),
                     foes.ToDictionary(f=>f.id,f=>JsonSerializer.Serialize(new {f.stats,f.targetable,f.intents})),
-                    JsonSerializer.Serialize(new {orbs,osty,local.MaxEnergy,menu.Arrows,
-                        counters=me.Relics.Where(r=>r.ShowCounter).Select(r=>r.DisplayAmount).ToArray()}));
-            var settlement=menu!=null?Follow(cm,run,encounter,me,roster,visible):null;
+                    JsonSerializer.Serialize(new {osty,local.MaxEnergy,menu.Arrows,
+                        counters=me.Relics.Where(r=>r.ShowCounter).Select(r=>r.DisplayAmount).ToArray()}),
+                    JsonSerializer.Serialize(combatStats[seat-1] with {block=null}),combatStats[seat-1].block,
+                    orbLock,observing?.LateReceipt??0);
             fight = new { osty, orbs, settlement,
                 actionScope = menu?.Scope != null, battle = roster.Id, ticket = view?.Token,
                 proposals = Mode == PlayMode.Confirm, direct = Mode == PlayMode.Direct,
@@ -406,6 +414,10 @@ internal static partial class Snapshot
                 enemies = foes
             };
         }
+        if(menu is {ChoicePage:true,HasActions:true,Blocked:false} && room is CombatRoom active &&
+           cm.IsInProgress && !cm.IsOverOrEnding && observing is {} log &&
+           ReferenceEquals(log.Run,run) && ReferenceEquals(log.Me,me) && ReferenceEquals(log.Battle,active.CombatState))
+            menu.FollowUp=log.SelectionProof(active);
         // Keep only material the local player can read. No account IDs, piles,
         // other hands, queued actions, RNG, save data, future rooms or chat.
         return new {
