@@ -194,7 +194,14 @@ function changed(a,b,step,allowDraw=false,continueSetup=false){
   if(step.instance==null)return '无法核对该牌实例，不继续或自动结束';
   const old=f.hand.find(c=>c.instance===step.instance), rest=f.hand.filter(c=>c!==old);
   const added=g.hand.filter(c=>!rest.some(r=>r.instance===c.instance));
-  if(added.length&&!(allowDraw&&f.actionScope&&g.actionScope&&added.every(c=>c.instance&&c.instance!==step.instance)))
+  const back=added.find(c=>c.instance===step.instance);
+  if(back){
+    if(!returnedPlay(a,b,step)||b.fight.settlement.isolated!==true||
+       !Number.isSafeInteger(f.settlement?.external)||g.settlement.external!==f.settlement.external)
+      return '回手牌已结算，来源或同时行动需重新核对';
+    if(['name','type','target','cost','star'].some(k=>old[k]!==back[k]))return '回手牌身份、目标类型或费用变化';
+  }
+  if(added.some(c=>c!==back)&&!(allowDraw&&f.actionScope&&g.actionScope&&added.every(c=>c.instance)))
     return '有新牌或不明牌出现';
   if(f.actionScope===true){
     if(!g.actionScope || !old || g.hand.length!==rest.length+added.length || g.hand.some(c=>!c.instance))
@@ -326,7 +333,8 @@ async function track(ctx,before,step,kind,label,index) {
     const g=b.fight, sameBattle=g&&g.battle===before.fight?.battle&&g.round===before.fight?.round;
     if(sameBattle&&g.phase==='Play'&&!available(g)){prev=null;continue;}
     if(step&&sameBattle&&g.phase==='Play'&&(step.instance==null?
-        g.hand.length>=before.fight.hand.length:g.hand.some(c=>c.instance===step.instance))){prev=null;continue;}
+        g.hand.length>=before.fight.hand.length:g.hand.some(c=>c.instance===step.instance))&&
+        (gap||!returnedPlay(before,b,step))){prev=null;continue;}
     if(step&&sameBattle&&g.phase==='Wait'&&!waiting(g)){prev=null;continue;}
     // An animation with player input temporarily disabled is not an end-turn
     // receipt. Neither is another player's ready flag.
@@ -402,20 +410,48 @@ function playback(before,after,step){
      r.seat!==before.seat||!pos(r.instance,2147483647)||r.round!==before.fight.round))return {active,problem:'连带记录不完整或已跨回合'};
   return {active,rows};
 }
-function ownBuffs(old,now,proof){
-  if(!proof?.isolated || !Array.isArray(proof.buffs) || !proof.buffs.length ||
+// A same-instance return is not a draw and not a second authorization.
+// Neither a changed slot nor a change to HP or a power proves it was played.
+function returnedPlay(a,b,step){
+  const f=a.fight,g=b.fight,prior=f?.settlement;
+  if(!f?.actionScope||!g?.actionScope||!available(g)||f.battle!==g.battle||f.round!==g.round||
+     a.act!==b.act||a.floor!==b.floor||a.screen!==b.screen||!sameSeat(a,b)||
+     !nonce(g.ticket)||f.ticket===g.ticket||!Number.isSafeInteger(prior?.attempt)||prior.attempt<0||
+     g.settlement?.started===false||!Number.isSafeInteger(g.settlement?.autoIndex)||
+     !playback(a,b,step).active)return false;
+  return [f,g].every(x=>x.hand.filter(c=>c.instance===step.instance).length===1);
+}
+function ownBuffs(old,now,proof,feral){
+  if(!proof?.isolated || !Array.isArray(proof.buffs) ||
      !Array.isArray(old)||!Array.isArray(now))return false;
   // Match every actual gain. A disappearance, duplicate name, unexplained
   // rewrite or teammate's effect is not a positive receipt.
   const prev=new Map(old.map(p=>[p.name,p])),current=new Set(now.map(p=>p.name));
-  if(prev.size!==old.length||current.size!==now.length||old.some(p=>!current.has(p.name)))return false;
+  const spent=feral&&prev.get(feral)?.amount===1;
+  if(prev.size!==old.length||current.size!==now.length||
+     old.some(p=>!current.has(p.name)&&!(spent&&p.name===feral)))return false;
   return now.every(p=>{
     const was=prev.get(p.name);
     if(eq(was,p))return true;
+    if(spent&&p.name===feral&&p.amount===0)return true;
     const matches=proof.buffs.filter(x=>x?.name===p.name);
     return matches.length===1&&Number.isSafeInteger(matches[0].amount)&&matches[0].amount>0&&
       Number.isSafeInteger(p.amount)&&(!was||Number.isSafeInteger(was.amount))&&
       p.amount-(was?.amount??0)===matches[0].amount;
+  });
+}
+// A targeted skill can also trigger Letter Opener. Do not explain away
+// damage by the mere presence of a relic: verify its reset and every target.
+function opener(a,b,card,proof){
+  if(card?.type!=='Skill'||proof?.isolated!==true||!Number.isSafeInteger(a.fight.settlement?.external)||
+     a.fight.settlement.external!==proof.external||!playback(a,b,{instance:card.instance}).active)return false;
+  const i=a.relics.findIndex(r=>r.counter==='LetterOpener');
+  if(i<0||a.relics[i].amount!==2||b.relics[i]?.counter!=='LetterOpener'||b.relics[i].amount!==0||
+     a.fight.enemies.length!==b.fight.enemies.length)return false;
+  return a.fight.enemies.every(e=>{
+    const now=b.fight.enemies.find(t=>t.id===e.id), {hp,block}=e.stats;
+    return Number.isInteger(hp)&&Number.isInteger(block)&&block>=0&&now?.stats.hp>0&&
+      eq({...e,stats:{...e.stats,hp:hp-Math.max(0,5-block),block:Math.max(0,block-5)}},now);
   });
 }
 const queue=o=>o&&[o.capacity,o.unknown,o.slots];
@@ -426,11 +462,17 @@ function decisionDrift(a,b,remaining,last){
   const self=board=>board.party[board.seat-1].stats;
   const proof=b.fight.settlement, prior=a.fight.settlement;
   const outside=Number.isSafeInteger(prior?.external)&&prior.external!==proof?.external;
+  const cardBefore=a.fight.hand.find(c=>c.instance===last.instance);
+  const feral=cardBefore?.cost==='0'&&cardBefore.type==='Attack'&&returnedPlay(a,b,last)&&
+    Number.isSafeInteger(prior.external)&&typeof proof.feral==='string'&&proof.feral;
   if(self(a).hp!==self(b).hp || self(a).max!==self(b).max)return '本机生命或状态变化';
   if(!eq(self(a).powers,self(b).powers) && !(proof?.finished===last.instance &&
-     proof.serial===prior?.serial+1 && !outside && ownBuffs(self(a).powers,self(b).powers,proof)))
+     proof.serial===prior?.serial+1 && !outside && ownBuffs(self(a).powers,self(b).powers,proof,feral)))
     return '本机生命或状态变化';
   if(self(b).block<self(a).block)return '本机格挡减少';
+  if(self(a).block!==self(b).block&&proof&&Object.hasOwn(proof,'blockGain')&&
+     (!Number.isSafeInteger(proof.blockGain)||proof.blockGain!==self(b).block-self(a).block))
+    return '格挡增量与本机结算记录不符';
   if(self(a).block!==self(b).block||!eq(queue(a.fight.orbs),queue(b.fight.orbs))){
     if(outside)return '有其他行动且本机格挡或充能球变化，重新判断';
     if(prior?.attempt!=null&&(!Number.isSafeInteger(prior.external)||proof?.isolated!==true))
@@ -440,15 +482,17 @@ function decisionDrift(a,b,remaining,last){
     const card=a.fight.hand.find(c=>c.instance===step.instance);
     const live=b.fight.hand.find(c=>c.instance===step.instance);
     if(!card||!live||live.body!==card.body)return '后续牌实例或效果变化';
+    if(prior?.attempt!=null && cardIssue(b,live,step))return '后续牌或指定目标不再可用';
     if(step.player&&!eq(a.party[step.player-1].stats,b.party[step.player-1].stats))return '后续队友目标状态变化';
     if(step.enemy||['AllEnemies','RandomEnemy'].includes(card.target)){
       if(outside){
         const affected=x=>x.fight.enemies.filter(e=>!step.enemy||step.enemy===e.id).map(e=>[e.id,e.stats]);
         if(!eq(affected(a),affected(b)))return '其他行动期间后续目标状态变化';
       }
-      if(step.enemy&&last.enemy&&last.enemy!==step.enemy){
+      if(step.enemy&&last.enemy!==step.enemy&&(last.enemy||
+         cardBefore?.type==='Skill'&&a.relics.some(r=>r.counter==='LetterOpener'&&r.amount===2))){
         const target=x=>x.fight.enemies.find(e=>e.id===step.enemy)?.stats;
-        if(!eq(target(a),target(b)))return '后续另一目标受到伤害或状态变化';
+        if(!eq(target(a),target(b))&&!opener(a,b,cardBefore,proof))return '后续另一目标受到伤害或状态变化';
       }
       const aims=x=>x.fight.enemies.filter(e=>!step.enemy||e.id===step.enemy)
         .map(e=>[e.id,e.name,e.targetable,e.stats.powers,e.intents]);
@@ -518,6 +562,8 @@ async function sequence(ctx,b,a) {
         return report(issue+(next.problem?'；'+next.problem:''),next.problem?next.board:undefined);
       }
       const observed=playback(b,next.board,step);
+      const back=observed.active&&returnedPlay(b,next.board,step);
+      if(back){facts.push(original[i]+' 已回手');extraDraw=true;}
       if(observed.active){pending.pop();active.push(original[i]);unconfirmed=false;}
       if(observed.problem)incomplete=true;
       for(const x of observed.rows||[]){auto.push(faceName(x.name)+'#'+x.instance);autoIds.add(x.instance);}
@@ -529,7 +575,7 @@ async function sequence(ctx,b,a) {
         [step,...rest].every(x=>['None','Self'].includes(f.hand.find(c=>c.instance===x.instance)?.target));
       const reason=observed.problem||(observed.rows?.length?'核见本机自动出牌，需重新决定':'')||
         changed(b,next.board,step,ctx.manual===true,continueSetup)||decisionDrift(b,next.board,rest,step);
-      if(!reason&&next.board.fight.hand.length>b.fight.hand.length-1){
+      if(!reason&&next.board.fight.hand.length>b.fight.hand.length-(back?0:1)){
         extraDraw=true;facts.push('另有新牌；只续原计划');
       }
       if(reason){
@@ -542,7 +588,7 @@ async function sequence(ctx,b,a) {
       b=next.board;
     }
     if(!a.endTurn)return {...report('未代为结束回合',b),waitable:true};
-    if(extraDraw)return report('有新牌，未提交结束回合，请重新决定',b);
+    if(extraDraw)return report('有新牌或回手牌，未提交结束回合，请重新决定',b);
     const ends=b.menu?.choices.map((r,i)=>r.kind==='end'?i+1:0).filter(Boolean)||[];
     const token=b.menu?.ticket;
     if(!ctx.active())return report('已停止，未结束回合');

@@ -14,7 +14,7 @@ function localVote(b){
 function decision(b){
   if(b?.status!=='ok')return '';
   const f=b.fight, rows=choices(b);
-  if(b.menu?.info.some(x=>/不支持|人工查看|未能核实|无法核对|手动操作/u.test(x)))return '需要人工核对';
+  if(b.menu?.info.some(x=>/不支持|人工查看|未能核实|尚未核实|无法核对|手动操作/u.test(x)))return '需要人工核对';
   if(f){
     if(f.phase==='Select')return rows.length?'选择':'';
     if(f.phase==='Wait'||f.ended||f.side==='Enemy')return '';
@@ -26,6 +26,20 @@ function decision(b){
   if(!options.length)return '';
   if(options.every(x=>['map','relic'].includes(x.kind))&&localVote(b))return '';
   return '选择';
+}
+// Only concrete idle combat reads qualify. Never obscure a picker, usable
+// item, warning or manual decision. A wait line carries no action ticket.
+function waitingLine(b){
+  const f=b?.fight;
+  if(!f||!Object.hasOwn(f,'pendingSeats')||b.status!=='ok'||f.phase!=='Wait'||f.ready!==false||
+     f.partial||choices(b).length||b.menu?.grid||b.menu?.followUp||decision(b))return '';
+  if(f.side==='Enemy')return '敌方行动，本机未到出牌时机。';
+  if(!f.ended||f.side!=='Player')return '';
+  const seats=f.pendingSeats;
+  if(!Array.isArray(seats)||new Set(seats).size!==seats.length||
+     seats.some(n=>!Number.isInteger(n)||n<1||n>b.party.length||n===b.seat)||
+     f.waitingForTeam!==(seats.length>0))return '本机已结束回合，等待席位未核实。';
+  return '本机已结束回合，'+(seats.length?'等队友：'+seats.map(n=>'P'+n).join('、')+' 未结束。':'等待我方阶段结束。');
 }
 const page=b=>JSON.stringify([b.act,b.floor,b.screen,b.fight?.battle,b.fight?.round,b.fight?.phase]);
 const inventory=b=>JSON.stringify([b.gold,b.deckSize,b.potions,b.relics?.map(x=>x.name)]);
@@ -208,4 +222,4 @@ function recap(frame){
   lines.push('扣血不计溢出；回血↑按受方生命回升。协助增伤无法单独核算，额外伤害未知，不作零。');
   return {id:r.battle,text:lines.join('\n')};
 }
-module.exports={decision,orbState,orbText,compact,potionMenu,withoutPaint,localVote,effect,picked,recap};
+module.exports={decision,waitingLine,orbState,orbText,compact,potionMenu,withoutPaint,localVote,effect,picked,recap};

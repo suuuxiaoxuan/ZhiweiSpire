@@ -183,8 +183,11 @@ namespace MegaCrit.Sts2.Core.Entities.Players {
     }
 }
 namespace MegaCrit.Sts2.Core.Entities.Powers {public enum PowerType{Buff,Debuff}}
-namespace MegaCrit.Sts2.Core.Models.Relics { public class PenNib:PowerModel{} }
-namespace MegaCrit.Sts2.Core.Models.Powers {public class KnockdownPower:PowerModel{public int Amount;}}
+namespace MegaCrit.Sts2.Core.Models.Relics { public class PenNib:PowerModel{} public class Kunai:PowerModel{} }
+namespace MegaCrit.Sts2.Core.Models.Powers {
+    public class KnockdownPower:PowerModel{public int Amount;}
+    public class FeralPower:PowerModel{} public class DexterityPower:PowerModel{} public class StrengthPower:PowerModel{}
+}
 namespace MegaCrit.Sts2.Core.ValueProps {public class ValueProp {public bool attack;public bool IsPoweredAttack()=>attack;}}
 namespace MegaCrit.Sts2.Core.Combat.History {
     public class CombatHistoryEntry{}
@@ -228,7 +231,8 @@ namespace MegaCrit.Sts2.Core.Combat {
         public CombatState DebugOnlyGetState()=>battle;
         public bool IsPartOfPlayerTurn(Player who)=>true;
         public bool IsExecutingCardOrPotionEffect(Player who)=>false;
-        public bool IsPlayerReadyToEndTurn(Player p)=>false;
+        public HashSet<Player> Ended=new();
+        public bool IsPlayerReadyToEndTurn(Player p)=>Ended.Contains(p);
     }
 }
 namespace MegaCrit.Sts2.Core.Rooms {public class CombatRoom{public CombatState CombatState;public string RoomType="Monster";}}

@@ -279,6 +279,11 @@ class SpireReader {
         if(game&&!this.watch?.eligible(frame,epoch))return prefix+'同玩时段或本局已变化，未沿用局面。';
         if(continuation&&(!combined||!continuation.active()||!plans.sameSeat(continuation.prior,frame)))
           return prefix+'无法核实同一局和席位，未续接局面。';
+        const idle=combined&&name!==INSPECT&&!args.full&&!args.map&&require('./decisions').waitingLine(frame);
+        if(idle){
+          last=frame;delivered=batch;
+          return prefix+idle;
+        }
         const withBoard=name!==INSPECT||combined;
         let action=this.send&&withBoard?actionTicket(frame,this.direct):null;
         let notice=this.send?actionNotice(frame.fight,action,this.direct):'';

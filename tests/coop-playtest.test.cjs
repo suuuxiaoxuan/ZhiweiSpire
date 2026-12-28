@@ -798,3 +798,123 @@ test('same eight four-player reads: structured deltas keep all changes, measure 
   t.diagnostic('structured vs brief UTF-8 bytes incl anchor: '+JSON.stringify(sizes));
 });
 
+
+function bounce082(edit=()=>{},name='爪击'){
+  const h=nativePair(),f=h.b.fight,m=h.b.party[1].stats;
+  Object.assign(f.hand[0],{type:'Attack',cost:'0',name});
+  m.powers=[{name:'野性',amount:1,body:'本回合',tips:[]}];
+  h.play=p=>{
+    const c=f.hand.splice(p.card-1,1)[0],s=f.settlement;
+    s.attempt++;s.serial++;s.finished=c.instance;s.isolated=true;s.buffs=[];s.feral=null;
+    if(c.instance===1){
+      f.hand.push(c); f.enemies[0].stats.hp-=3;
+      s.feral='野性';m.powers[0].amount=0;
+      edit(f,m,s);
+    }else {f.discard++;f.energy--;}
+    return {v:1,status:'submitted'};
+  };
+  return h;
+}
+test('082 native play returning to hand settles immediately; only the named second card, never auto-end',async()=>{
+  for(const name of ['爪击','超越光速','眼部攻击','特斯拉线圈']){
+    const h=bounce082(()=>{},name);
+    const r=await h.s.step(combo(code(await h.s.step(state))));
+    a.match(r,/已回手/);a.doesNotMatch(r,/结果未知|结算未确认/);
+    a.deepEqual(h.sent.map(p=>p.card),[1,1]);a.equal(h.s.stats().settled,2);
+    a.ok(h.s.stats().reads<=5);
+  }
+});
+test('082 hand animation or receipt mismatch alone never confirms a bounce',async()=>{
+  for(const key of ['attempt','serial','finished','autoIndex','started']){
+    const h=bounce082((f,m,s)=>{if(key==='started')s.started=false;else delete s[key];});
+    const r=await h.s.step(combo(code(await h.s.step(state))));
+    a.match(r,/结算未确认|结果未知/);a.equal(h.sent.length,1);
+  }
+});
+test('082 native return settles but still stops for a different decision or provenance',async()=>{
+  for(const edit of [(f,m,s)=>s.external++,(f,m,s)=>s.feral=null,(f,m,s)=>s.isolated=false,
+      (f,m)=>m.powers.push({name:'未知',amount:1,body:'',tips:[]}),(f,m)=>m.hp--,
+      f=>f.hand[0].cost='0',f=>f.hand[0].instance=44,f=>f.hand[0].playable=false,
+      f=>f.enemies[0].stats.hp=0,f=>f.enemies[0].targetable=false]){
+    const h=bounce082(edit);
+    const r=await h.s.step(combo(code(await h.s.step(state))));
+    a.match(r,/已回手/,edit+r);a.equal(h.s.stats().settled,1);a.equal(h.sent.length,1,edit+r);
+  }
+});
+test('082 isolated proc window requires exact block delta, matching buffs and no other action',async()=>{
+  for(const flag of ['ok','unproven','peer','different','debuff']){
+    const h=bounce082((f,m,s)=>{
+      m.block=6;s.blockGain=flag==='different'?5:6;
+      m.powers.push({name:'敏捷',amount:1,body:'收到',tips:[]});
+      if(flag!=='debuff')s.buffs=[{name:'敏捷',amount:1}];
+      if(flag==='peer')s.external++;
+      if(flag==='unproven')s.isolated=false;
+    });
+    const r=await h.s.step(combo(code(await h.s.step(state))));
+    a.equal(h.sent.length,flag==='ok'?2:1,flag+r);
+  }
+});
+test('082 waiting seats are compact on read, timeout and chat; full opt-in and no stale play',async()=>{
+  const h=bench(4,2),old=code(await h.s.step(state));
+  idle(h);h.b.fight.pendingSeats=[1,4];
+  const r=await h.s.step(state);
+  a.match(r,/P1、P4/);a.doesNotMatch(r,/测试牌|局面码|木桩/);
+  const end=await h.s.step({tool:'wait_for_decision',timeoutMs:100});
+  a.match(end,/等候到时.*P1、P4/s);a.doesNotMatch(end,/测试牌|局面码|木桩/);
+  await h.s.step(combo(old));a.equal(h.sent.length,0);
+  a.match(await h.s.step({...state,full:true}),/木桩/);
+  const q=party();idle(q.h);q.h.b.fight.pendingSeats=[1];await q.h.s.step(state);
+  q.h.onRead=()=>q.inbox.lines.push({id:1,seat:1,ai:false,text:'我来'});
+  const news=await q.h.s.step({tool:'wait_for_decision',timeoutMs:1000});
+  a.match(news,/新队聊.*P1.*我来/s);a.doesNotMatch(news,/局面码|木桩|测试牌/);
+});
+test('082 long wait can opt into full decision without streaming idle views',async()=>{
+  const h=bench(3,2);idle(h);h.b.fight.pendingSeats=[1];
+  await h.s.step(state);h.onRead=(b,n)=>{if(n>=2)next(b);};
+  const r=await h.s.step({tool:'wait_for_decision',timeoutMs:300000,full:true});
+  a.match(r,/出牌.*局面码.*测试牌/s);a.doesNotMatch(r,/未结束/);a.equal(h.sent.length,0);
+});
+
+test('082 return at original slot also settles for a single play, no named power required',async()=>{
+  const h=bounce082((f,m,s)=>{f.hand.reverse();s.feral=null;m.powers=[];});
+  const r=await h.s.step({tool:'spire_play',card:1,enemy:1,frame:code(await h.s.step(state)),endTurn:true});
+  a.match(r,/已结算.*已回手/);a.equal(h.sent.length,1);a.equal(h.s.stats().settled,1);
+});
+test('082 native Letter Opener reset must match all visible damage before a different target',async()=>{
+  for(const what of ['verified','noReset','wrong','dead','peer','intent']){
+    const h=nativePair(),f=h.b.fight,after=h.after;
+    f.enemies.push({...structuredClone(f.enemies[0]),id:2});
+    f.enemies[1].stats.block=2;
+    h.b.relics=[{counter:'LetterOpener',name:'开信刀',amount:2,body:'计数',tips:[]}];
+    h.after=()=>{
+      after();if(h.sent.length!==1)return;
+      if(what!=='noReset')h.b.relics[0].amount=0;
+      f.enemies[0].stats.hp-=what==='wrong'?4:5;
+      f.enemies[1].stats.block=0;f.enemies[1].stats.hp-=3;
+      if(what==='peer')f.settlement.external++;
+      if(what==='intent')f.enemies[1].intents[0].label='8';
+      if(what==='dead')f.enemies[1].stats.hp=0;
+    };
+    const r=await h.s.step({tool:'spire_sequence',frame:code(await h.s.step(state)),cards:[{card:1,enemy:1},{card:2,enemy:2}]});
+    a.equal(h.sent.length,what==='verified'?2:1,what+r);
+  }
+});
+test('082 idle lines never hide a manual warning or invent seats, actions or decisions',async()=>{
+  const h=bench(3,2);idle(h);h.b.fight.pendingSeats=[1,1,2];
+  a.match(await h.s.step(state),/席位未核实/);
+  h.b.menu.info=['当前操作界面尚未核实。'];
+  a.match(await h.s.step({tool:'wait_for_decision',timeoutMs:1200}),/需要人工核对/);
+  h.b.menu.info=[];h.b.fight.side='Enemy';
+  a.match(await h.s.step(state),/敌方行动/);
+  const reads=h.s.stats().reads;
+  for(const bad of [{timeoutMs:600001},{timeoutMs:99},{full:'yes'},{wait:true}]){
+    a.match(await h.s.step({tool:'spire_wait',...bad}),/timeoutMs|仅出牌/);
+  }
+  a.equal(h.s.stats().reads,reads);a.equal(h.sent.length,0);
+});
+test('082 same four-seat idle frame, literal rendered bytes with and without full',async t=>{
+  const h=bench(4,2);idle(h);h.b.fight.pendingSeats=[1,3,4];
+  const light=await h.s.step(state),full=await h.s.step({...state,full:true});
+  a.ok(Buffer.byteLength(light)<Buffer.byteLength(full));
+  t.diagnostic('idle bytes: '+Buffer.byteLength(full)+' -> '+Buffer.byteLength(light));
+});

@@ -552,6 +552,36 @@ public static class PlayerCases {
             var peerOrb=Play();me.OrbQueue.Orbs.Add(new OrbModel{Owner=me});
             Must(Send(peerOrb)=="stale" && peerOrb.Reason=="orbs","uncredited orb ignored");
             board.children.Remove(localOrbs);me.OrbQueue=new();
+            cm.Ended.Add(me);
+            var idle=Read().GetProperty("fight");
+            Must(idle.GetProperty("waitingForTeam").GetBoolean()&&
+                idle.GetProperty("pendingSeats").GetArrayLength()==1&&
+                idle.GetProperty("pendingSeats")[0].GetInt32()==1,"only living unfinished peers");
+            cm.Ended.Add(other);
+            Must(Read().GetProperty("fight").GetProperty("pendingSeats").GetArrayLength()==0,"ready peer still pending");
+            cm.Ended.Clear();
+            var feral=new MegaCrit.Sts2.Core.Models.Powers.FeralPower{Owner=me.Creature,DisplayAmount=1};
+            feral.Title.value="野性";me.Creature.Powers.Add(feral);
+            var kunai=new MegaCrit.Sts2.Core.Models.Relics.Kunai{ShowCounter=true,DisplayAmount=2};
+            me.Relics.Add(kunai);hand.Model.Type="Attack";hand.Model.Cost=0;
+            var oldSerial=Proof().GetProperty("serial").GetInt32();
+            Must(Send(Play())=="submitted","attack for native return");
+            history.Add(new CardPlayFinishedEntry{CardPlay=Finish(me)});
+            Must(Proof().GetProperty("serial").GetInt32()==oldSerial,"finished without matching start");
+            history.Add(new CardPlayStartedEntry{CardPlay=Finish(me)});
+            history.Add(new BlockGainedEntry{Receiver=me.Creature,Amount=2});
+            me.Creature.Block+=2;feral.DisplayAmount=0;kunai.DisplayAmount=0;
+            history.Add(new PowerReceivedEntry{Amount=1,Power=new MegaCrit.Sts2.Core.Models.Powers.DexterityPower{
+                Type=PowerType.Buff,Owner=me.Creature}});
+            history.Add(new CardPlayFinishedEntry{CardPlay=Finish(me)});
+            var active=Proof();
+            Must(active.GetProperty("serial").GetInt32()==oldSerial+1&&active.GetProperty("started").GetBoolean()&&
+                active.GetProperty("feral").GetString()=="野性"&&active.GetProperty("isolated").GetBoolean()&&
+                active.GetProperty("blockGain").GetInt32()==2&&active.GetProperty("buffs").GetArrayLength()==1,
+                "same physical card in hand with isolated native proc receipts");
+            history.Add(new BlockGainedEntry{Receiver=me.Creature,Amount=2});
+            Must(!Proof().GetProperty("isolated").GetBoolean(),"unrelated late proc credited");
+            me.Relics.Remove(kunai);me.Creature.Powers.Remove(feral);hand.Model.Type="Skill";hand.Model.Cost=1;
         }
         var expired=Get("end") with {Deadline=0};Must(Send(expired)=="expired","expired");
         end.fault=true;var fault=Get("end");Must(Send(fault)=="unknown" && Send(GetUnknown(fault))=="stale" && end.clicks==2,"unknown retried");

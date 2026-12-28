@@ -98,7 +98,18 @@ internal static partial class Snapshot
         private Choice? origin;
         private bool started,clean,choosing;
         private int attempt;
-        private int requestRound,external,initialBlock,blockCredit;
+        private int requestRound,external,initialBlock,blockCredit,procBlock;
+        private string? feral;
+        private bool attack;
+        private readonly HashSet<string> primed=new();
+        private bool Triggered(string kind) => primed.Contains(kind) &&
+            Me.Relics.Any(r=>r.ShowCounter&&CounterKind(r)==kind&&r.DisplayAmount==0);
+        // A null applier is not a general self-buff permit. Only the matching
+        // attack, effect, amount and actual displayed counter reset qualify.
+        private bool CounterBuff(PowerReceivedEntry e)=>attack && e.Amount==1 &&
+            (e.Applier==null || ReferenceEquals(e.Applier,Me.Creature)) &&
+            (e.Power is DexterityPower && Triggered("Kunai") ||
+             e.Power is StrengthPower && Triggered("Shuriken"));
         private long completedAt;
         private readonly HashSet<OrbModel> additions=new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<string,int> buffs=new();
@@ -191,7 +202,8 @@ internal static partial class Snapshot
                     if(play.IsAutoPlay && ReferenceEquals(play.Player,Me))
                         Keep(automatic,new Played(++autoIndex,Battle.RoundNumber,Array.IndexOf(party,Me.Creature)+1,
                             Title(play.Card),true,ids.CardNumber(play.Card)),16);
-                    if(pending is {} request && !play.IsAutoPlay && play.IsLastInSeries && ReferenceEquals(play.Player,Me) &&
+                    if(started && requestRound==Battle.RoundNumber && pending is {} request &&
+                       !play.IsAutoPlay && play.IsLastInSeries && ReferenceEquals(play.Player,Me) &&
                        ReferenceEquals(play.Card,request.Card) && ReferenceEquals(play.Target,request.Target)){
                         pending=null;finished=number;++serial;completedAt=Environment.TickCount64;
                     }
@@ -215,13 +227,20 @@ internal static partial class Snapshot
                         if(started && clean && origin!=null && block.CardPlay is {} source && !source.IsAutoPlay &&
                            ReferenceEquals(source.Player,Me) && ReferenceEquals(source.Card,origin.Card))
                             blockCredit=checked(blockCredit+block.Amount);
+                        // Proc entries need not name a card. Count them only
+                        // inside an uninterrupted local play, never as late
+                        // credit for a future ticket or as a teammate assist.
+                        else if(Isolated && block.CardPlay==null && attack &&
+                           (pending!=null || LateReceipt>0 && Triggered("OrnamentalFan") && block.Amount==4))
+                            procBlock=checked(procBlock+block.Amount);
                         else Disturb();
                     }
                     if(Seat(block.CardPlay?.Player.Creature) is {} giver)giver.BlockGiven+=block.Amount;
                     break;
                 case PowerReceivedEntry applied when applied.Amount>0 && applied.Power.IsVisible:
                     if(ReferenceEquals(applied.Power.Owner,Me.Creature)){
-                        if(started && clean && pending!=null && ReferenceEquals(applied.Applier,Me.Creature) &&
+                        if(Isolated && (pending!=null && ReferenceEquals(applied.Applier,Me.Creature) ||
+                            (pending!=null || LateReceipt>0) && CounterBuff(applied)) &&
                             applied.Power.Type==PowerType.Buff && applied.Amount<=int.MaxValue &&
                             applied.Amount==decimal.Truncate(applied.Amount)){
                             var title=Format(()=>applied.Power.Title.GetFormattedText());
@@ -263,9 +282,17 @@ internal static partial class Snapshot
         }
         internal void Begin(Choice choice,Roster roster){
             Update();number=roster.CardNumber(choice.Card);priorPen=null;
+            procBlock=0;feral=null;primed.Clear();
+            attack=choice.Card.Type.ToString()=="Attack";
             try{
                 var pen=Me.Relics.SingleOrDefault(r=>r.ShowCounter&&CounterKind(r)=="PenNib");
                 if(pen!=null)priorPen=pen.DisplayAmount;
+                if(attack){
+                    var power=Me.Creature.Powers.OfType<FeralPower>().SingleOrDefault(p=>p.IsVisible&&p.DisplayAmount==1);
+                    if(power!=null)feral=Format(()=>power.Title.GetFormattedText());
+                    foreach(var r in Me.Relics.Where(r=>r.ShowCounter && r.DisplayAmount==2))
+                        if(CounterKind(r) is "Kunai" or "Shuriken" or "OrnamentalFan")primed.Add(CounterKind(r));
+                }
             }catch{ /* Unknown is not a trigger. */ }
             ++attempt;choosing=false;requestRound=Battle.RoundNumber;initialBlock=Me.Creature.Block;
             blockCredit=0;additions.Clear();buffs.Clear();started=false;clean=true;
@@ -274,6 +301,7 @@ internal static partial class Snapshot
         internal void Cancel(){pending=origin=null;clean=started=choosing=false;}
         internal bool BrieflyWait=>pending!=null && Environment.TickCount64-sentAt<165;
         private object Evidence()=>new {attempt,serial,finished,autoIndex,automatic=automatic.ToArray(),external,
+            started,feral=LocalReceipt>0?feral:null,blockGain=LocalReceipt>0?(long)blockCredit+procBlock:0,
             isolated=LocalReceipt>0,buffs=LocalReceipt>0?buffs.Select(p=>new {name=p.Key,amount=p.Value}).ToArray():null};
         internal object Observe(Foe[] visible){
             if(pending!=null && (requestRound!=Battle.RoundNumber||!choosing&&Environment.TickCount64-sentAt>12000))Cancel();

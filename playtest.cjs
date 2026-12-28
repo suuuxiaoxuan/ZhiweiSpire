@@ -41,7 +41,7 @@ function session(players,reader){
   reader??=new SpireReader(undefined,'player');
   // No scheduler, model requests, app history or notifications. Waiting is a
   // bounded foreground read on a previously verified local session.
-  const {decision,withoutPaint,recap}=require('./host/decisions');
+  const {decision,waitingLine,withoutPaint,recap}=require('./host/decisions');
   const {lobby,notes}=require('./host/lobby');
   const {setTimeout:sleep}=require('node:timers/promises');
   reader.watch={epoch:1,canWait:()=>true};
@@ -211,9 +211,10 @@ function session(players,reader){
         }
         const unavailable=news===null&&wasReady;
         if(failures>=3||news||unavailable||stop||why==='需要人工核对'||(id&&key===id)){
-          const state=await run('spire_state',args,b);
+          const idle=waitingLine(b);
+          const state=await run('spire_state',idle&&!readyOnly?{}:args,b);
           const label=stop||(readyOnly&&why!=='需要人工核对'?'操作就绪 · ':'')+why;
-          return withCard((news?'〔新队聊〕':unavailable?'〔队聊暂不可用〕':failures?'〔连续读取超时〕':'〔'+label+'〕')+'\n'+state+(news||''),true);
+          return withCard((news?'〔新队聊〕':unavailable?'〔队聊暂不可用〕':failures?'〔连续读取超时〕':'〔'+label+'〕')+'\n'+state+(news||''),!idle);
         }
         key=id;
         const delay=Math.min(readyOnly?65:why?95:300,Math.max(0,ms-(performance.now()-start)));
@@ -222,7 +223,7 @@ function session(players,reader){
       // Discard the ticket, including the one held by turn(), on timeout.
       token=null;
       await run('spire_state',{},{v:1,status:'timeout'});
-      return closed||'等候到时，未发操作；可继续等候或主动查看。';
+      return closed||'等候到时，未发操作；'+(failures?'':waitingLine(lastBoard))+'可继续等候或主动查看。';
     }finally{waiting=false;}
   }
   async function perform(command,request){
@@ -266,9 +267,10 @@ function session(players,reader){
     try{
       if(readyMs)return await wait(readyMs,true,args);
       if(tool==='spire_wait'){
-        if(Object.keys(args).some(k=>k!=='timeoutMs')||('timeoutMs' in args&&
-           (!Number.isInteger(args.timeoutMs)||args.timeoutMs<100||args.timeoutMs>180000)))return 'timeoutMs 为 100–180000。';
-        return await wait(args.timeoutMs??90000);
+        if(Object.keys(args).some(k=>k!=='timeoutMs'&&k!=='full')||('full' in args&&typeof args.full!=='boolean')||
+           ('timeoutMs' in args&&(!Number.isInteger(args.timeoutMs)||args.timeoutMs<100||args.timeoutMs>600000)))
+          return 'timeoutMs 为 100–600000；full 只接受布尔值。';
+        return await wait(args.timeoutMs??90000,false,args.full?{full:true}:{});
       }
       canMerge=false;
       if(action){receipt='';receiptRequest=request;}
@@ -331,7 +333,7 @@ const help=[
   '{"tool":"spire_brief"} 启用决策简报，spire_state 加 brief:false 恢复，full:true 临时展开。',
   '{"tool":"spire_delta"} 启用结构化战斗增量；spire_state 加 delta:false 恢复，full:true 看全。',
   '{"tool":"wait_for_ready","timeoutMs":12000} 同 spire_state 加 waitReady:true；只等当前动画，不跨回合，不排队发牌。',
-  '{"tool":"wait_for_decision","timeoutMs":90000} 同 spire_wait。动作加 wait:true 等下一决定或队聊，不隐含结束；中断或未知立即返回。',
+  '{"tool":"wait_for_decision","timeoutMs":90000,"full":true} 同 spire_wait，最长 600 秒；full 只在需要决定时展开。动作可加 wait:true，不隐含结束；队聊、中断或未知立即返回。',
   '{"tool":"spire_state","mini":true} 极简战斗读数，false 还原，full:true 临时展开。{"tool":"spire_recap"} 回看最近一战，不动局面码。',
   '{"tool":"spire_notes","text":"本局战术"} 省略 text 只读，空串清空。',
   '{"tool":"spire_chat","limit":20} 查历史，可加 before 序号；队聊不占出牌锁。',
@@ -345,7 +347,7 @@ function cli(argv){
   function stop(){s.close();rl.close();process.stdin.pause();}
   process.once('SIGINT',stop);
   rl.once('close',()=>s.close());
-  console.log('0.8.1 · '+players+' 人 · 未连接。进局交棒后发送 {"tool":"spire_state"}；help 查看用法。');
+  console.log('0.8.2 · '+players+' 人 · 未连接。进局交棒后发送 {"tool":"spire_state"}；help 查看用法。');
   rl.on('line',async line=>{
     if(line==='quit')return stop();
     if(line==='help')return console.log(help);

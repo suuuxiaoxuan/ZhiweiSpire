@@ -398,14 +398,16 @@ internal static partial class Snapshot
                         counters=me.Relics.Where(r=>r.ShowCounter).Select(r=>r.DisplayAmount).ToArray()}),
                     JsonSerializer.Serialize(combatStats[seat-1] with {block=null}),combatStats[seat-1].block,
                     orbLock,observing?.LateReceipt??0);
+            bool ended=cm.IsPlayerReadyToEndTurn(me);
+            var pendingSeats=playersAct && ended ? run.Players.Select((player,i)=>(player,seat:i+1))
+                .Where(x=>!ReferenceEquals(x.player,me) && x.player.Creature.IsAlive &&
+                          !cm.IsPlayerReadyToEndTurn(x.player)).Select(x=>x.seat).ToArray():null;
             fight = new { osty, orbs, settlement,
                 actionScope = menu?.Scope != null, battle = roster.Id, ticket = view?.Token,
                 proposals = Mode == PlayMode.Confirm, direct = Mode == PlayMode.Direct,
                 round = battle.RoundNumber, side = battle.CurrentSide.ToString(),
                 phase = selecting ? "Select" : playing ? "Play" : "Wait",
-                ended = cm.IsPlayerReadyToEndTurn(me),
-                waitingForTeam = playersAct && cm.IsPlayerReadyToEndTurn(me) && run.Players.Any(p =>
-                    !ReferenceEquals(p,me) && p.Creature.IsAlive && !cm.IsPlayerReadyToEndTurn(p)),
+                ended, pendingSeats, waitingForTeam = pendingSeats is {Length:>0},
                 ready = playing && !selecting && !partial && menu?.StopPlay!=true && Ready(manager,cm,me,hand.InCardPlay),
                 energy = local.Energy, capacity = local.MaxEnergy,
                 stars = me.Character.ShouldAlwaysShowStarCounter || local.Stars > 0 ? local.Stars : (int?)null,
